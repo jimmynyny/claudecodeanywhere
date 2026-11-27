@@ -5,7 +5,8 @@
 #   cd claudecodeanywhere
 #   ./install.sh
 #
-# Installs every prerequisite (Homebrew, Node, tmux, gh, Claude Code), walks through the
+# First makes sure that the prerequisites are installed and working (Xcode Command Line Tools,
+# Homebrew, Node, tmux, gh, Claude Code) and stops if one of them is not. Then walks through the
 # logins that need a browser, accepts Remote Control once, writes the config, installs the
 # launchd agent, and prints the Orchestrator link. Safe to rerun; every step is skipped when
 # already done.
@@ -68,9 +69,23 @@ claude_tty() { if [ -n "$TTY_DEV" ]; then claude "$@" <"$TTY_DEV"; else claude "
 if [ $CHECK -eq 1 ]; then step "Claude Code Anywhere: checking this Mac (nothing will be changed)"; else step "Claude Code Anywhere: installing on $(hostname -s)"; fi
 
 # ---------------------------------------------------------------- Homebrew
-step "1. Homebrew"
+step "1. Command Line Tools and Homebrew"
 BREW_BIN=""
 for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -x "$b" ] && BREW_BIN="$b" && break; done
+# git, and everything that Homebrew builds or links, comes from Apple's Command Line Tools (or Xcode).
+clt_ok() { local d; d=$(xcode-select -p 2>/dev/null) && [ -x "$d/usr/bin/git" ]; }
+if clt_ok; then ok "Command Line Tools at $(xcode-select -p)"
+elif [ $CHECK -eq 1 ]; then fail "Xcode Command Line Tools are not installed (xcode-select --install)"; PROBLEMS=$((PROBLEMS+1))
+elif [ -z "$BREW_BIN" ]; then echo "  Xcode Command Line Tools are not installed; the Homebrew installer below installs them."
+elif [ $YES -eq 1 ]; then fail "Xcode Command Line Tools are not installed. Run: xcode-select --install   then run ./install.sh again."; exit 1
+else
+  echo "  Xcode Command Line Tools are not installed. A dialog from Apple will open: click Install and wait for it to finish."
+  xcode-select --install >/dev/null 2>&1 || true
+  printf '  waiting for the Command Line Tools (up to 30 minutes)'
+  for i in $(seq 1 360); do clt_ok && break; printf '.'; sleep 5; done; echo
+  clt_ok || { fail "Command Line Tools are still not installed. Finish that install, then run ./install.sh again."; exit 1; }
+  ok "Command Line Tools installed at $(xcode-select -p)"
+fi
 if [ -n "$BREW_BIN" ]; then
   eval "$("$BREW_BIN" shellenv)"
   ok "Homebrew at $BREW_BIN"
@@ -84,6 +99,11 @@ else
   [ -n "$BREW_BIN" ] || { fail "Homebrew did not install."; exit 1; }
   eval "$("$BREW_BIN" shellenv)"
   ok "Homebrew installed"
+  clt_ok || { fail "Homebrew installed, but the Xcode Command Line Tools are still missing. Run: xcode-select --install   then run ./install.sh again."; exit 1; }
+fi
+if [ -n "$BREW_BIN" ] && ! brew --version >/dev/null 2>&1; then
+  fail "Homebrew is installed at $BREW_BIN but 'brew --version' fails. Repair it (brew doctor) before installing CCA."
+  PROBLEMS=$((PROBLEMS+1)); [ $CHECK -eq 1 ] || exit 1
 fi
 
 # ---------------------------------------------------------------- packages
@@ -96,17 +116,36 @@ need_formula() { # name command
 need_formula node node
 need_formula tmux tmux
 if [ $GITHUB -eq 1 ]; then need_formula gh gh; fi
+# "Working" means that the binary starts and reports a version, not only that it is on the PATH.
+CLAUDE_MIN="2.1.289"   # the oldest version CCA has been verified against
+claude_version() { local v; v=$(claude --version 2>/dev/null | head -1) || return 1; [[ "$v" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]] && echo "${BASH_REMATCH[1]}"; }
+if ! command -v claude >/dev/null 2>&1; then
+  if [ $CHECK -eq 1 ]; then fail "Claude Code is not installed"; PROBLEMS=$((PROBLEMS+1))
+  else echo "  installing Claude Code…"; brew install --cask claude-code@latest >/dev/null; hash -r; fi
+fi
 if command -v claude >/dev/null 2>&1; then
-  ok "Claude Code $(claude --version 2>/dev/null | head -1)"
-elif [ $CHECK -eq 1 ]; then
-  fail "Claude Code is not installed"; PROBLEMS=$((PROBLEMS+1))
-else
-  echo "  installing Claude Code…"; brew install --cask claude-code@latest >/dev/null; ok "Claude Code installed ($(claude --version | head -1))"
+  if CLAUDE_V=$(claude_version); then
+    ok "Claude Code $CLAUDE_V works ($(command -v claude))"
+    if [ "$(printf '%s\n' "$CLAUDE_MIN" "$CLAUDE_V" | sort -V | head -1)" != "$CLAUDE_MIN" ]; then
+      warn "Claude Code $CLAUDE_V is older than $CLAUDE_MIN, the oldest version CCA was verified with; update it (claude update, or brew upgrade --cask claude-code@latest)"
+    fi
+  else
+    fail "Claude Code is installed at $(command -v claude) but 'claude --version' fails. Reinstall it: brew reinstall --cask claude-code@latest"
+    PROBLEMS=$((PROBLEMS+1))
+  fi
+elif [ $CHECK -eq 0 ]; then
+  fail "Claude Code did not install: 'claude' is not on the PATH. Try: brew install --cask claude-code@latest"; PROBLEMS=$((PROBLEMS+1))
 fi
 if command -v node >/dev/null 2>&1; then
   NODE_V=$(node -p 'process.versions.node')
   if node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=18)?0:1)'; then ok "Node $NODE_V runs TypeScript natively (22.18+ needed)"
   else fail "Node $NODE_V is too old; CCA needs 22.18 or newer (brew upgrade node)"; PROBLEMS=$((PROBLEMS+1)); fi
+fi
+
+# Nothing below can work without the tools above, so an install stops here if one is missing or broken.
+if [ $CHECK -eq 0 ] && [ $PROBLEMS -gt 0 ]; then
+  echo; fail "Stopped before changing anything else: $PROBLEMS prerequisite problem(s) above. Fix them, then run ./install.sh again."
+  exit 1
 fi
 
 # ---------------------------------------------------------------- repo deps
