@@ -54,6 +54,15 @@ confirm() { # confirm "question" (default yes) -> exit status
   [[ -z "$a" || "$a" =~ ^[Yy] ]]
 }
 PROBLEMS=0
+# Claude Code cannot read from /dev/tty on macOS: it exits with "EINVAL: invalid argument, kqueue".
+# Interactive claude commands therefore get the terminal's real device (for example /dev/ttys003).
+TTY_DEV=""
+if [ -t 0 ]; then TTY_DEV=$(tty)
+else
+  t=$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ' || true)
+  if [ -n "$t" ] && [ -c "/dev/$t" ]; then TTY_DEV="/dev/$t"; fi
+fi
+claude_tty() { if [ -n "$TTY_DEV" ]; then claude "$@" <"$TTY_DEV"; else claude "$@"; fi; }
 
 [ "$(uname -s)" = "Darwin" ] || { fail "CCA runs on macOS only."; exit 1; }
 if [ $CHECK -eq 1 ]; then step "Claude Code Anywhere: checking this Mac (nothing will be changed)"; else step "Claude Code Anywhere: installing on $(hostname -s)"; fi
@@ -114,9 +123,14 @@ if [[ "$LOGIN" == yes* ]]; then ok "logged in as ${LOGIN#yes }"
 elif [ $CHECK -eq 1 ] || [ $YES -eq 1 ]; then fail "Claude Code is not logged in; run: claude auth login"; PROBLEMS=$((PROBLEMS+1))
 else
   echo "  A browser will open to sign in to claude.ai."
-  claude auth login </dev/tty || true
+  claude_tty auth login || true
   LOGIN=$(claude_logged_in 2>/dev/null || echo no)
-  if [[ "$LOGIN" == yes* ]]; then ok "logged in as ${LOGIN#yes }"; else fail "still not logged in"; PROBLEMS=$((PROBLEMS+1)); fi
+  if [[ "$LOGIN" == yes* ]]; then ok "logged in as ${LOGIN#yes }"
+  else
+    fail "still not logged in. Run 'claude auth login' in this terminal, then run ./install.sh again."
+    echo "    The Orchestrator cannot start, and Remote Control cannot be accepted (step 10), until Claude Code is logged in."
+    PROBLEMS=$((PROBLEMS+1))
+  fi
 fi
 
 # ---------------------------------------------------------------- GitHub login
@@ -143,7 +157,7 @@ rc_accept_interactive() {
   echo "  then press ${bold}Ctrl-C${reset} to come back here."
   confirm "Ready?" || true
   TMPD=$(mktemp -d /tmp/cca-rc-check.XXXX)
-  (cd "$TMPD" && claude remote-control --name "CCA setup check" --spawn=session </dev/tty) || true
+  (cd "$TMPD" && claude_tty remote-control --name "CCA setup check" --spawn=session) || true
   rm -rf "$TMPD"
 }
 step "6. Remote Control one-time acceptance"
@@ -193,12 +207,12 @@ fi
 
 # ---------------------------------------------------------------- Remote Control check + result
 # Wait for the Orchestrator to come up, or for the agent to say why it cannot.
-wait_for_orchestrator() { # prints: up | rc-needed | other | down
-  local i s
+wait_for_orchestrator() { # prints: up | rc-needed | no-login | other | down
+  local i s r
   for i in $(seq 1 "${1:-45}"); do
     s=$(curl -sf --max-time 5 "http://127.0.0.1:$PORT/api/status" 2>/dev/null || true)
     if [ -n "$s" ]; then
-      r=$(node -e 'const s=JSON.parse(process.argv[1]); if (s.orchestrator && s.orchestrator.link) console.log("up"); else if (s.warnings.some(w=>/Remote Control has not been enabled/.test(w))) console.log("rc-needed"); else console.log("")' "$s")
+      r=$(node -e 'const s=JSON.parse(process.argv[1]); if (s.orchestrator && s.orchestrator.link) console.log("up"); else if (s.warnings.some(w=>/Remote Control has not been enabled/.test(w))) console.log("rc-needed"); else if (s.login && s.login.loggedIn === false) console.log("no-login"); else console.log("")' "$s" 2>/dev/null || true)
       [ -n "$r" ] && { echo "$r"; return; }
     fi
     sleep 1
@@ -207,16 +221,29 @@ wait_for_orchestrator() { # prints: up | rc-needed | other | down
 }
 if [ $CHECK -eq 0 ]; then
   step "10. Remote Control acceptance (functional check)"
+  RC_MANUAL="run 'claude remote-control' once in a terminal, answer y, press Ctrl-C when it says Connected, then: launchctl kickstart -k gui/$UID_NUM/com.claudecodeanywhere.agent"
   R=$(wait_for_orchestrator 45)
   if [ "$R" = "rc-needed" ]; then
-    if [ $YES -eq 1 ]; then fail "Remote Control not yet accepted: run 'claude remote-control' once in a terminal, answer y, Ctrl-C, then: launchctl kickstart -k gui/$(id -u)/com.claudecodeanywhere.agent"; PROBLEMS=$((PROBLEMS+1))
+    if [ $YES -eq 1 ]; then fail "Remote Control not yet accepted: $RC_MANUAL"; PROBLEMS=$((PROBLEMS+1))
     else
       rc_accept_interactive
       launchctl kickstart -k "gui/$UID_NUM/com.claudecodeanywhere.agent"
       R=$(wait_for_orchestrator 60)
-      [ "$R" = "up" ] && ok "Remote Control accepted; Orchestrator is up" || warn "the Orchestrator has not appeared yet; check ~/Library/Logs/ClaudeCodeAnywhere/agent.log"
+      if [ "$R" = "up" ]; then ok "Remote Control accepted; Orchestrator is up"
+      elif [ "$R" = "rc-needed" ]; then fail "Remote Control is still not accepted: $RC_MANUAL"; PROBLEMS=$((PROBLEMS+1))
+      else warn "the Orchestrator has not appeared yet; check ~/Library/Logs/ClaudeCodeAnywhere/agent.log"; fi
     fi
   elif [ "$R" = "up" ]; then ok "Remote Control works; Orchestrator is up"
+  elif [ "$R" = "no-login" ]; then
+    fail "not checked: Claude Code is not logged in (step 4), so the Orchestrator cannot start."
+    echo "    Run 'claude auth login', then run ./install.sh again. A new Mac will also need the one-time"
+    echo "    Remote Control acceptance, and the installer walks through it on that second run."
+    [[ "$LOGIN" == yes* ]] && PROBLEMS=$((PROBLEMS+1))
+  elif [ "$R" = "down" ]; then fail "not checked: the agent is not answering on port $PORT"
+  else
+    warn "the Orchestrator did not come up within 45 seconds, and the agent has not reported why yet."
+    echo "    Check: curl -s http://127.0.0.1:$PORT/api/status   and   ~/Library/Logs/ClaudeCodeAnywhere/agent.err.log"
+    echo "    If the status warns that Remote Control has not been enabled: $RC_MANUAL"
   fi
 fi
 
@@ -231,6 +258,7 @@ else
     ok("agent "+s.agentVersion+" on "+s.machine+", Claude Code "+(s.claudeVersion||"?"));
     for (const w of s.warnings) warn(w);
     if (s.orchestrator && s.orchestrator.link) { ok("Orchestrator: "+s.orchestrator.name); console.log("\n  Open it from any device:\n  "+s.orchestrator.link+"\n"); }
+    else if (s.warnings.length || (s.login && s.login.loggedIn === false)) console.log("\n  The Orchestrator has not started. Fix the items marked above; the agent retries on its own and the Orchestrator\n  then appears in your claude.ai session list as \"CCA Orchestrator ("+s.machine+")\".\n");
     else console.log("\n  The Orchestrator is starting; it appears in your claude.ai session list within a minute as \"CCA Orchestrator ("+s.machine+")\".\n");
   ' "$STATUS"
 fi
