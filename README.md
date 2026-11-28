@@ -130,10 +130,39 @@ a project it does not have yet and it clones the repository first.
 What the installer sets up:
 
 - `~/Library/LaunchAgents/com.claudecodeanywhere.agent.plist`, a per-user launchd
-  job that starts the agent at login and restarts it if it dies. No terminal, menu bar item, or
-  babysitting required. After a cold boot with FileVault on, nothing runs until the disk is
+  job that starts the agent at login and restarts it if it dies. No terminal or babysitting
+  required. After a cold boot with FileVault on, nothing runs until the disk is
   unlocked at the login screen; `sudo fdesetup authrestart` skips that once for a planned restart.
 - `~/Library/Application Support/ClaudeCodeAnywhere/config.json` (see Configuration).
+- A menu bar icon (see below), which the agent builds from source when it starts.
+
+### The menu bar icon
+
+Some problems can only be fixed by someone at the Mac: an expired Claude login, the one-time
+Remote Control acceptance, an agent that is not running. The menu bar icon shows the state of
+this Mac's CCA and offers those fixes.
+
+| Icon | Meaning |
+| - | - |
+| Plain radio-waves symbol | The agent, the Claude login and the Orchestrator are all fine. |
+| Yellow radio-waves symbol | Something needs a look but CCA works: the Orchestrator is still starting, or there is a warning such as "this Mac sleeps on AC power". |
+| Red warning triangle | CCA is not usable from your phone: Claude is signed out, Remote Control has not been enabled, the Orchestrator is not running, or the agent is down. A notification is shown when this starts. |
+
+The menu lists the Orchestrator's state, the Claude login (with the date until which it is
+valid, when Claude Code reports one) and every warning from the agent. Its actions:
+
+- **Sign In to Claude Again…** opens a Terminal window that runs `claude auth login` and then
+  tells the agent to start the Orchestrator at once.
+- **Enable Remote Control…** appears only when that acceptance is missing, and walks through it.
+- **Restart the Orchestrator** restarts its session; the conversation is kept.
+- **Restart the Agent**, or **Start the Agent** when it is down.
+- **Open the Orchestrator** and **Open the Logs Folder**.
+
+The agent compiles the icon from `apps/menubar/main.swift` with `swiftc` (part of the Xcode
+Command Line Tools) each time the source changes, so an upgrade also updates the icon. It runs
+as its own launchd job, `com.claudecodeanywhere.menubar`. Quitting it from its menu keeps it
+quit until the next login or agent restart. To switch it off for good, set `menuBar` to `false`
+in the config and run `scripts/install-menubar.sh --uninstall`.
 
 To remove the agent: `scripts/uninstall-agent.sh`. Running servers and sessions in tmux are
 left alone. To remove everything, also delete the Application Support folder above and the
@@ -247,6 +276,7 @@ that were running in it are lost, so the Orchestrator confirms first if it is bu
 | `orchestrator.enabled` | `true` | Set `false` to run the agent without an Orchestrator. |
 | `orchestrator.permissionMode` | `null` | Permission mode for the Orchestrator session. |
 | `preventSleep` | `false` | Run `caffeinate -s` while the agent is up. |
+| `menuBar` | `true` | Build and run the menu bar icon. |
 
 Restart after editing: `launchctl kickstart -k gui/$(id -u)/com.claudecodeanywhere.agent`.
 
@@ -358,7 +388,8 @@ Every Mac upgrades itself from GitHub; nothing is pushed from one Mac to another
 | Symptom | Cause and fix |
 | - | - |
 | Orchestrator missing from the session list | Agent not running or Claude not logged in. `curl localhost:7777/api/status`; check `agent.err.log`; on the Mac run `claude auth login`. |
-| "Claude Code is not logged in" warning | The claude.ai login expired. This needs a browser on the Mac; nothing remote can fix it. |
+| "Claude Code is not logged in" warning | The claude.ai login expired. This needs a browser on the Mac; nothing remote can fix it. At the Mac, click the red CCA icon in the menu bar and choose Sign In to Claude. |
+| No CCA icon in the menu bar | `swiftc` is missing or the build failed: run `scripts/install-menubar.sh` and read its output. CCA works without the icon. |
 | `create_project` fails at the GitHub step | `gh auth status` on the Mac; re-login or check the token's permissions. The folder is kept; `start_server` works once fixed. |
 | Server start times out with a trust prompt on screen | Trust was not recorded. Check `~/.claude.json` is writable; `~/.claude.json.cca-backup` is the copy taken before the last write. |
 | "Remote Control has not been enabled on this Mac yet" | Run `claude remote-control` once in a terminal there and accept. |
@@ -387,6 +418,8 @@ packages/agent/src/
   exec.ts, log.ts  process execution and logging
 packages/cca-mcp/src/main.ts   the cca MCP server (stdio), forwards to the agent
 orchestrator/CLAUDE.md.tmpl    the Orchestrator's instructions; installed on every agent start
+apps/menubar/main.swift        the menu bar icon (AppKit, one file, built with swiftc)
+scripts/install-menubar.sh     build and install the menu bar icon; the agent runs it at start
 install.sh                     one-shot installer: prerequisites, logins, config, launchd agent
 scripts/install-agent.sh       launchd install only (idempotent); uninstall-agent.sh
 scripts/upgrade.sh             pull the latest CCA and restart the agent

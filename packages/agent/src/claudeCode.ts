@@ -168,6 +168,8 @@ export interface AuthStatus {
   loggedIn: boolean;
   email: string | null;
   subscription: string | null;
+  /** ISO time at which the stored login expires, when Claude Code reports it. */
+  expiresAt: string | null;
   raw: string;
 }
 
@@ -179,10 +181,11 @@ export async function authStatus(): Promise<AuthStatus> {
       loggedIn: j.loggedIn === true,
       email: typeof j.email === 'string' ? j.email : null,
       subscription: typeof j.subscriptionType === 'string' ? j.subscriptionType : null,
+      expiresAt: typeof j.loginExpiresAt === 'string' ? j.loginExpiresAt : null,
       raw: '',
     };
   } catch {
-    return { loggedIn: false, email: null, subscription: null, raw: (r.stdout + r.stderr).trim().slice(0, 500) };
+    return { loggedIn: false, email: null, subscription: null, expiresAt: null, raw: (r.stdout + r.stderr).trim().slice(0, 500) };
   }
 }
 

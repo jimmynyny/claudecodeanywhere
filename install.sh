@@ -221,7 +221,7 @@ else
     fs.writeFileSync(cfg, JSON.stringify({
       rootDir: root, userName: user, machineName: name, port: Number(port), githubOwner: null,
       defaultSpawn: "same-dir", defaultPermissionMode: null, handoffPermissionMode: "auto",
-      pinned: [], orchestrator: { enabled: true, permissionMode: null }, preventSleep: false
+      pinned: [], orchestrator: { enabled: true, permissionMode: null }, preventSleep: false, menuBar: true
     }, null, 2) + "\n");' "$CONFIG" "$ROOT" "$NAME" "$PORT" "$USER_NAME"
   ok "config written: root $ROOT, machine $NAME"
 fi
@@ -242,6 +242,17 @@ if [ $CHECK -eq 1 ]; then
   if launchctl print "gui/$(id -u)/com.claudecodeanywhere.agent" >/dev/null 2>&1; then ok "launchd job loaded"; else fail "launchd job not installed"; PROBLEMS=$((PROBLEMS+1)); fi
 else
   CCA_PORT="$PORT" "$REPO/scripts/install-agent.sh" | sed 's/^/  /'
+fi
+
+# The agent builds the menu bar icon itself each time it starts, so this step only reports.
+step "9b. Menu bar icon (status, sign in again, restart)"
+MB_LABEL="com.claudecodeanywhere.menubar"
+if [ $CHECK -eq 1 ]; then
+  if launchctl print "gui/$UID_NUM/$MB_LABEL" >/dev/null 2>&1; then ok "menu bar icon is running"; else warn "menu bar icon is not running (the agent installs it when it starts; see agent.log)"; fi
+else
+  for i in $(seq 1 60); do launchctl print "gui/$UID_NUM/$MB_LABEL" >/dev/null 2>&1 && break; sleep 1; done
+  if launchctl print "gui/$UID_NUM/$MB_LABEL" >/dev/null 2>&1; then ok "menu bar icon is running; look for the CCA icon at the top right of the screen"
+  else warn "the menu bar icon did not start within a minute. Run scripts/install-menubar.sh to see why. CCA works without it."; fi
 fi
 
 # ---------------------------------------------------------------- Remote Control check + result

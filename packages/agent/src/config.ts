@@ -35,6 +35,8 @@ export interface Config {
   };
   /** Run `caffeinate -s` while the agent is up. */
   preventSleep: boolean;
+  /** Build and run the menu bar status icon (scripts/install-menubar.sh). */
+  menuBar: boolean;
 }
 
 function accountFullName(): string {
@@ -61,6 +63,7 @@ export function defaultConfig(): Config {
     pinned: [],
     orchestrator: { enabled: true, permissionMode: null },
     preventSleep: false,
+    menuBar: true,
   };
 }
 

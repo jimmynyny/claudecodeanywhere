@@ -46,6 +46,13 @@ export class Supervisor {
     return [...this.backoff.entries()].map(([key, b]) => ({ key, ...b }));
   }
 
+  /** Check the login again and retry everything now, without waiting for timers or backoff. */
+  async recheck(): Promise<void> {
+    this.lastLoginCheck = 0;
+    this.backoff.clear();
+    await this.tick();
+  }
+
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;

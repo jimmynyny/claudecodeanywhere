@@ -87,6 +87,24 @@ export function createApi(d: Deps): http.Server {
       };
     }),
     compile('GET', '/api/sessions', async () => d.servers.snapshot()),
+    // Used by the menu bar app after a sign-in: check the login again and retry at once.
+    compile('POST', '/api/recheck', async () => {
+      await d.supervisor.recheck();
+      const h = await health(d.cfg, d.supervisor);
+      return { loggedIn: h.login.loggedIn, orchestrator: (await d.servers.running(orchestrator.ORCH_DIR)) ? 'running' : 'not running', warnings: h.warnings };
+    }),
+    compile('POST', '/api/orchestrator/restart', async () => {
+      if (!d.cfg.orchestrator.enabled) throw new ApiError(409, 'The Orchestrator is disabled in the config');
+      log('info', 'orchestrator restart requested');
+      await d.servers.stop(orchestrator.ORCH_DIR);
+      await d.supervisor.recheck();
+      const view = await d.servers.running(orchestrator.ORCH_DIR);
+      if (!view) {
+        const p = d.supervisor.problems().find((x) => x.key === 'orchestrator');
+        throw new ApiError(503, `The Orchestrator did not come back: ${p?.lastError ?? 'see the agent log'}`);
+      }
+      return { restarted: true, name: view.name, link: view.link };
+    }),
     compile('GET', '/api/orchestrator', async () => (await d.servers.running(orchestrator.ORCH_DIR)) ?? null),
     compile('GET', '/api/projects', async ({ query }) => d.projects.list(query.get('query') ?? undefined)),
     compile('POST', '/api/projects', async ({ body }) => {
@@ -194,6 +212,8 @@ export function createApi(d: Deps): http.Server {
     const send = (status: number, payload: unknown) => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
+      // The menu bar app polls with ?quiet=1; successful polls would otherwise fill the log.
+      if (status < 400 && url.searchParams.get('quiet') === '1') return;
       log(status >= 500 ? 'error' : 'info', `${method} ${url.pathname} ${status} ${Date.now() - started}ms`);
     };
     try {

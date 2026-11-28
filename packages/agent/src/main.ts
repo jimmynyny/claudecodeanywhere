@@ -1,5 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { loadConfig, CONFIG_PATH, AGENT_VERSION } from './config.ts';
+import { spawn, execFile, type ChildProcess } from 'node:child_process';
+import path from 'node:path';
+import { loadConfig, CONFIG_PATH, AGENT_VERSION, REPO_ROOT } from './config.ts';
 import { ServerManager } from './servers.ts';
 import { Projects } from './projects.ts';
 import { Jobs } from './jobs.ts';
@@ -35,6 +36,16 @@ api.listen(cfg.port, '127.0.0.1', () => {
   log('info', `listening on http://127.0.0.1:${cfg.port}`);
   supervisor.start();
 });
+
+// The menu bar icon is built from source on this Mac. Doing it here means that an upgrade
+// (git pull, agent restart) also installs or rebuilds it; the script does nothing when it is current.
+if (cfg.menuBar) {
+  execFile(path.join(REPO_ROOT, 'scripts', 'install-menubar.sh'), ['--if-changed'], { timeout: 5 * 60_000 }, (err, stdout, stderr) => {
+    const out = (stdout + stderr).trim().split('\n').filter(Boolean).join(' | ');
+    if (err) log('warn', 'menu bar app was not installed', out || err.message);
+    else if (out) log('info', `menu bar app: ${out}`);
+  });
+}
 
 let caffeinate: ChildProcess | null = null;
 if (cfg.preventSleep) {
