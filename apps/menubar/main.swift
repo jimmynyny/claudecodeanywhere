@@ -261,6 +261,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var peers: [Peer] = []
     var clusterProblem: String?
     var peerLevels: [String: Level] = [:]
+    /// Just launched or just woke up: the network may still be coming back, so nothing is shown
+    /// as wrong yet. The icon shows that CCA is checking, and the menu is refreshed more often.
+    var settlingUntil = Date().addingTimeInterval(60)
+    var agentSettling = false
+    var settling: Bool { Date() < settlingUntil || agentSettling }
+    var fastTimer: Timer?
     var misses = 0
     var busy: String?
     var timer: Timer?
@@ -274,7 +280,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.refresh() }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.settlingUntil = Date().addingTimeInterval(90)
+            self?.render()
+            self?.refresh()
+        }
+        fastTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self, self.settling else { return }
+            self.refresh()
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) { refresh() }
@@ -287,9 +301,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.state = State.from(own)
                 self.peers = (json["peers"] as? [[String: Any]] ?? []).map(Peer.init)
                 self.clusterProblem = json["problem"] as? String
+                self.agentSettling = json["settling"] as? Bool ?? false
+                // Everything answered and nothing is wrong: no need to wait out the rest of the period.
+                if self.overallLevelNow == .ok && self.clusterProblem == nil && !self.agentSettling { self.settlingUntil = Date() }
             } else {
                 // One missed poll is normal while the agent restarts; report it on the second.
                 self.misses += 1
+                self.agentSettling = false
                 if self.misses < 2 && self.state.agentUp { return }
                 self.state = State.agentDown()
                 self.peers = []
@@ -301,6 +319,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func announceIfWorse() {
+        // While settling, nothing is announced and nothing is remembered as "already bad", so a
+        // problem that is still there afterwards is announced then.
+        if settling { firstResult = false; return }
         let level = state.level
         if !firstResult && level == .problem && lastNotified != .problem {
             notify("Claude Code Anywhere", state.headline + ". Click the CCA icon in the menu bar to fix it.")
@@ -317,12 +338,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The icon shows the worst state of any Mac in the cluster.
-    var overallLevel: Level {
+    var overallLevelNow: Level {
         let all = [state.level] + peers.compactMap { $0.level }
         return all.max { $0.rawValue < $1.rawValue } ?? state.level
     }
 
+    /// While settling, trouble is shown as "checking" (a warning at most), never as a problem.
+    var overallLevel: Level { settling && overallLevelNow != .ok ? .warning : overallLevelNow }
+    var checking: Bool { settling && (overallLevelNow != .ok || clusterProblem != nil) }
+
     var overallHeadline: String {
+        if checking { return state.agentUp ? "Checking this Mac and the others…" : "Starting up…" }
         if state.level != .ok || overallLevel == .ok { return state.headline }
         let bad = peers.filter { ($0.level ?? .ok) != .ok }
         return bad.map { "\($0.machine): \($0.summary)" }.joined(separator: "; ")
@@ -330,6 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func render() {
         let (symbol, color): (String, NSColor?) = {
+            if checking { return ("arrow.triangle.2.circlepath", nil) }
             switch overallLevel {
             case .ok: return ("dot.radiowaves.left.and.right", nil)
             case .warning: return ("dot.radiowaves.left.and.right", .systemYellow)
@@ -354,7 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let title = state.machine.isEmpty ? "Claude Code Anywhere" : "Claude Code Anywhere on \(state.machine)"
         addInfo(title, bold: true)
-        addInfo(busy ?? state.headline)
+        addInfo(busy ?? (checking ? overallHeadline : state.headline))
         menu.addItem(.separator())
         addInfo(state.orchestratorLine)
         if state.agentUp { addInfo(state.loginLine) }
@@ -375,7 +402,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addSessions(state.sessions, heading: "Running on This Mac", to: menu)
             menu.addItem(.separator())
             addInfo("Other Macs", bold: true)
-            if let clusterProblem { addInfo("⚠︎ " + clusterProblem) }
+            if checking && (clusterProblem != nil || peers.isEmpty) { addInfo("Looking for your other Macs…") }
+            else if let clusterProblem { addInfo("⚠︎ " + clusterProblem) }
             else if peers.isEmpty { addInfo("None found yet on your Tailscale network") }
             for peer in peers { menu.addItem(peerItem(peer)) }
             if !peers.isEmpty { addAction("Update CCA on All Macs", #selector(upgradeAll), enabled: busy == nil) }
@@ -388,7 +416,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// One line per other Mac, with a submenu that holds its details and the actions on it.
     func peerItem(_ peer: Peer) -> NSMenuItem {
+        let unsettled = settling && peer.level != .some(.ok) && peer.level != nil
         let color: NSColor = {
+            if unsettled { return .systemGray }
             switch peer.level {
             case .some(.ok): return .systemGreen
             case .some(.warning): return .systemYellow
@@ -398,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }()
         let it = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         let title = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color])
-        title.append(NSAttributedString(string: "\(peer.machine): \(peer.summary)"))
+        title.append(NSAttributedString(string: "\(peer.machine): \(unsettled ? "checking…" : peer.summary)"))
         it.attributedTitle = title
 
         let sub = NSMenu()

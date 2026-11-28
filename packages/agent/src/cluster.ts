@@ -16,6 +16,8 @@ import { run } from './exec.ts';
 import { log } from './log.ts';
 
 const POLL_MS = 30_000;
+/** After a start or a wake from sleep, the network needs a moment; nothing is reported as wrong until then. */
+const SETTLE_MS = 90_000;
 const TAILSCALE_TTL_MS = 10_000;
 const PEER_TIMEOUT_MS = 10_000;
 const ACTION_TIMEOUT_MS = 150_000;
@@ -58,6 +60,8 @@ export interface PeerView {
 
 export interface ClusterView {
   enabled: boolean;
+  /** Just started or just woke up: what looks wrong may only be the network coming back. */
+  settling: boolean;
   self: { machine: string; tailscaleName: string | null; ip: string | null; listening: boolean };
   problem: string | null;
   peers: PeerView[];
@@ -91,6 +95,8 @@ export class Cluster {
   private known: Record<string, Known> = {};
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
+  private settlingUntil = Date.now() + SETTLE_MS;
+  private lastTickAt = Date.now();
 
   constructor(cfg: Config, actions: ClusterActions) {
     this.cfg = cfg;
@@ -105,7 +111,20 @@ export class Cluster {
   start(): void {
     if (!this.cfg.cluster.enabled) return;
     void this.poll();
-    this.timer = setInterval(() => void this.poll(), POLL_MS);
+    this.timer = setInterval(() => {
+      // A long gap between ticks means that the Mac was asleep: look again at once and give it time.
+      const now = Date.now();
+      if (now - this.lastTickAt > POLL_MS * 2.5) {
+        this.settlingUntil = now + SETTLE_MS;
+        log('info', 'cluster: this Mac woke up; checking the other Macs again');
+      }
+      this.lastTickAt = now;
+      void this.poll();
+    }, POLL_MS);
+    // While settling, look every few seconds so that the menu fills in quickly.
+    setInterval(() => {
+      if (this.settling()) void this.poll();
+    }, 6_000).unref();
   }
 
   stop(): void {
@@ -113,10 +132,16 @@ export class Cluster {
     this.server?.close();
   }
 
+  /** True for a short time after a start or a wake, until every connected peer has answered. */
+  settling(): boolean {
+    return Date.now() < this.settlingUntil;
+  }
+
   view(): ClusterView {
     const peers = [...this.peers.values()].sort((a, b) => a.machine.localeCompare(b.machine));
     return {
       enabled: this.cfg.cluster.enabled,
+      settling: this.settling(),
       self: { machine: this.cfg.machineName, tailscaleName: this.tailnet?.self.dnsName ?? null, ip: this.listenIp, listening: this.server !== null },
       problem: this.cfg.cluster.enabled ? this.problem : 'The cluster is switched off in the config (cluster.enabled).',
       peers,
@@ -193,6 +218,8 @@ export class Cluster {
         }),
       );
       for (const key of this.peers.keys()) if (!seen.has(key)) this.peers.delete(key);
+      // Settled early: Tailscale is up and every peer that is connected has answered.
+      if (this.settling() && [...this.peers.values()].every((p) => !p.online || p.reachable)) this.settlingUntil = 0;
       try {
         fs.writeFileSync(KNOWN_FILE, JSON.stringify(this.known, null, 2) + '\n');
       } catch (e) {

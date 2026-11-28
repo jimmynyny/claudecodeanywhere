@@ -56,7 +56,7 @@ api.listen(cfg.port, '127.0.0.1', () => {
   watchers.start();
   alertTimer = setInterval(() => {
     void fullStatus(core)
-      .then((status) => alerts.tick(status, cluster.view().peers))
+      .then((status) => (cluster.settling() ? undefined : alerts.tick(status, cluster.view().peers)))
       .catch((e) => log('error', 'alert check failed', e));
   }, 60_000);
 });

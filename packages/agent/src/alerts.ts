@@ -84,6 +84,7 @@ export class Alerts {
   private cfg: Config;
   private servers: ServerManager;
   private since = new Map<string, number>();
+  private lastTick = 0;
   private sent: Record<string, number> = {};
 
   constructor(cfg: Config, servers: ServerManager) {
@@ -98,6 +99,9 @@ export class Alerts {
 
   /** Called once a minute with a fresh view of the cluster. */
   async tick(selfStatus: Status, peers: PeerView[], now = Date.now()): Promise<void> {
+    // After a gap (this Mac slept), what was seen before is stale: start the clocks again.
+    if (this.lastTick && now - this.lastTick > 3 * 60_000) this.since.clear();
+    this.lastTick = now;
     await this.sweep(now);
     if (!this.cfg.alerts.enabled) return;
     const self = { machine: this.cfg.machineName, status: selfStatus };
