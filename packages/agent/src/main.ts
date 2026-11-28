@@ -5,7 +5,10 @@ import { ServerManager } from './servers.ts';
 import { Projects } from './projects.ts';
 import { Jobs } from './jobs.ts';
 import { Supervisor } from './supervisor.ts';
-import { createApi, fullStatus, recheck, restartOrchestrator } from './api.ts';
+import { createApi, fullStatus, recheck, restartOrchestrator, signInCode } from './api.ts';
+import * as signin from './signin.ts';
+import { Alerts } from './alerts.ts';
+import { Watchers } from './watchers.ts';
 import { Cluster } from './cluster.ts';
 import { upgrade } from './upgrade.ts';
 import * as orchestrator from './orchestrator.ts';
@@ -32,8 +35,13 @@ const cluster = new Cluster(cfg, {
   recheck: () => recheck(core),
   restartOrchestrator: () => restartOrchestrator(core),
   upgrade: () => upgrade({ restart: true }),
+  signInStart: (by) => signin.start(by),
+  signInCode: (code, by) => signInCode(core, code, by),
 });
-const api = createApi({ ...core, cluster });
+const alerts = new Alerts(cfg, servers);
+const watchers = new Watchers(cfg, servers);
+const api = createApi({ ...core, cluster, alerts, watchers });
+let alertTimer: NodeJS.Timeout | null = null;
 
 api.on('error', (e: NodeJS.ErrnoException) => {
   if (e.code === 'EADDRINUSE') log('error', `port ${cfg.port} is already in use; is another agent running?`);
@@ -45,6 +53,12 @@ api.listen(cfg.port, '127.0.0.1', () => {
   log('info', `listening on http://127.0.0.1:${cfg.port}`);
   supervisor.start();
   cluster.start();
+  watchers.start();
+  alertTimer = setInterval(() => {
+    void fullStatus(core)
+      .then((status) => alerts.tick(status, cluster.view().peers))
+      .catch((e) => log('error', 'alert check failed', e));
+  }, 60_000);
 });
 
 // The menu bar icon is built from source on this Mac. Doing it here means that an upgrade
@@ -67,6 +81,8 @@ function shutdown(signal: string): void {
   log('info', `received ${signal}; agent exiting (tmux servers keep running)`);
   supervisor.stop();
   cluster.stop();
+  watchers.stop();
+  if (alertTimer) clearInterval(alertTimer);
   caffeinate?.kill();
   api.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();

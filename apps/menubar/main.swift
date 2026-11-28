@@ -145,9 +145,13 @@ func parseISO(_ s: String) -> Date? {
 }
 
 /// Calls the agent. The completion handler runs on the main queue.
-func agentRequest(_ method: String, _ path: String, timeout: TimeInterval, done: @escaping ([String: Any]?, Int) -> Void) {
+func agentRequest(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval, done: @escaping ([String: Any]?, Int) -> Void) {
     var req = URLRequest(url: URL(string: "http://127.0.0.1:\(agentPort())\(path)")!)
     req.httpMethod = method
+    if let body {
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
     req.timeoutInterval = timeout
     req.cachePolicy = .reloadIgnoringLocalCacheData
     URLSession.shared.dataTask(with: req) { data, resp, _ in
@@ -346,7 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sub.addItem(.separator())
             if let link = st.orchestratorLink { addAction("Open Its Orchestrator", #selector(openLink(_:)), to: sub, object: link) }
             addAction(st.orchestratorUp ? "Restart Its Orchestrator" : "Start Its Orchestrator", #selector(restartPeerOrchestrator(_:)), enabled: st.loggedIn && busy == nil, to: sub, object: peer.machine)
-            if !st.loggedIn { addInfo("Sign in to Claude at that Mac: click its CCA icon", to: sub) }
+            addAction(st.loggedIn ? "Sign It In to Claude Again…" : "Sign It In to Claude…", #selector(signInPeer(_:)), enabled: busy == nil, to: sub, object: peer.machine)
             if st.needsRemoteControl { addInfo("Enable Remote Control at that Mac: click its CCA icon", to: sub) }
         } else if peer.online {
             addInfo("Connected to Tailscale, but its CCA agent is not answering", to: sub)
@@ -375,6 +379,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         it.isEnabled = enabled
         it.representedObject = object
         (target ?? menu).addItem(it)
+    }
+
+    /// Sign another Mac in from here: that Mac produces the link, this Mac's browser does the
+    /// sign-in, and the code that the page shows is sent back to complete it there.
+    @objc func signInPeer(_ sender: NSMenuItem) {
+        guard let machine = sender.representedObject as? String,
+              let path = machine.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
+        setBusy("Starting a sign-in on \(machine)…")
+        agentRequest("POST", "/api/cluster/\(path)/signin/start", timeout: 60) { [weak self] json, code in
+            guard let self else { return }
+            self.busy = nil
+            self.render()
+            guard code == 200, let link = json?["url"] as? String, let url = URL(string: link) else {
+                notify("Could not start the sign-in on \(machine)", json?["error"] as? String ?? "This Mac's agent did not answer.")
+                return
+            }
+            let account = json?["machineAccount"] as? String ?? "the same account as before"
+            NSWorkspace.shared.open(url)
+
+            let alert = NSAlert()
+            alert.messageText = "Sign \(machine) in to Claude"
+            alert.informativeText = "Your browser has opened Claude's sign-in page. Sign in as \(account). The page then shows a code: paste it here."
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+            field.placeholderString = "Code from the sign-in page"
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Sign In")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = field
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let entered = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entered.isEmpty else { return }
+
+            self.setBusy("Finishing the sign-in on \(machine)…")
+            agentRequest("POST", "/api/cluster/\(path)/signin/code", body: ["code": entered], timeout: 170) { [weak self] json, code in
+                guard let self else { return }
+                self.busy = nil
+                if code == 200 {
+                    notify("Claude Code Anywhere", "\(machine) is signed in to Claude again. Its Orchestrator returns within a minute.")
+                } else {
+                    notify("\(machine) was not signed in", json?["error"] as? String ?? "This Mac's agent did not answer.")
+                }
+                self.refresh()
+                self.render()
+            }
+        }
     }
 
     @objc func upgradeAll() {

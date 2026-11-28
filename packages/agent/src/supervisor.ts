@@ -5,6 +5,7 @@ import type { Projects } from './projects.ts';
 import * as orchestrator from './orchestrator.ts';
 import * as cc from './claudeCode.ts';
 import { log } from './log.ts';
+import { rememberAccount } from './signin.ts';
 
 const TICK_MS = 15_000;
 const LOGIN_CHECK_MS = 5 * 60_000;
@@ -61,6 +62,7 @@ export class Supervisor {
         const auth = await cc.authStatus();
         if (this.loginOk !== auth.loggedIn) log(auth.loggedIn ? 'info' : 'error', `Claude Code login: ${auth.loggedIn ? 'ok' : 'NOT logged in'}`, auth.email ?? auth.raw);
         this.loginOk = auth.loggedIn;
+        if (auth.loggedIn) rememberAccount(auth.email);
         this.lastLoginCheck = Date.now();
       }
       if (!this.loginOk) return; // nothing we start will work until someone logs in on this Mac

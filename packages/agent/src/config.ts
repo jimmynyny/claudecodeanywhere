@@ -10,6 +10,19 @@ export const CONFIG_PATH = path.join(APP_DIR, 'config.json');
 export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
 export const AGENT_VERSION = '0.1.0';
 
+/** A command that prints one JSON object per line; each event is forwarded to the session of its project. */
+export interface WatcherConfig {
+  name: string;
+  /** Shell command; it should run forever and print an event line whenever something happens. */
+  command: string;
+  /** Field of the event that names the project (compared with folder names, ignoring case and punctuation). */
+  projectField: string;
+  /** Optional field that names the session to prefer when a project has several. */
+  sessionField?: string;
+  /** Text typed into the session; {field} is replaced by that field of the event. */
+  message: string;
+}
+
 export interface Config {
   /** Folder that contains all project folders. */
   rootDir: string;
@@ -42,7 +55,13 @@ export interface Config {
     enabled: boolean;
     /** Port on this Mac's Tailscale address; every Mac in the cluster must use the same one. */
     port: number;
+    /** Whether this Mac is expected to be on all the time. null means "yes unless it has a battery". */
+    alwaysOn: boolean | null;
   };
+  /** Send a phone push when a Mac in the cluster needs attention. */
+  alerts: { enabled: boolean };
+  /** Outside event sources whose events are forwarded to sessions (see watchers.ts). Empty by default. */
+  watchers: WatcherConfig[];
 }
 
 function accountFullName(): string {
@@ -70,7 +89,9 @@ export function defaultConfig(): Config {
     orchestrator: { enabled: true, permissionMode: null },
     preventSleep: false,
     menuBar: true,
-    cluster: { enabled: true, port: 7778 },
+    cluster: { enabled: true, port: 7778, alwaysOn: null },
+    alerts: { enabled: true },
+    watchers: [],
   };
 }
 
@@ -88,6 +109,10 @@ export function loadConfig(): Config {
     ...raw,
     orchestrator: { ...d.orchestrator, ...(raw.orchestrator ?? {}) },
     cluster: { ...d.cluster, ...(raw.cluster ?? {}) },
+    alerts: { ...d.alerts, ...(raw.alerts ?? {}) },
+    watchers: Array.isArray(raw.watchers)
+      ? raw.watchers.filter((w) => w && typeof w.name === 'string' && typeof w.command === 'string' && typeof w.projectField === 'string' && typeof w.message === 'string')
+      : d.watchers,
     pinned: Array.isArray(raw.pinned) ? raw.pinned : d.pinned,
     allowRules: Array.isArray(raw.allowRules) ? raw.allowRules : d.allowRules,
   };

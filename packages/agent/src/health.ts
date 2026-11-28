@@ -46,6 +46,17 @@ export interface Health {
   codesigningIdentities: number | null;
   warnings: string[];
   supervisorProblems: ReturnType<Supervisor['problems']>;
+  /** This Mac is expected to be on all the time, so the others raise an alert when it goes offline. */
+  alwaysOn: boolean;
+  /** This version can send phone alerts about other Macs. */
+  alerts: boolean;
+}
+
+/** A Mac with a battery is a laptop, and a laptop that is offline is normal. */
+let hasBattery: boolean | null = null;
+async function batteryPresent(): Promise<boolean> {
+  if (hasBattery === null) hasBattery = /InternalBattery/.test((await run('pmset', ['-g', 'batt'])).stdout);
+  return hasBattery;
 }
 
 export async function health(cfg: Config, supervisor: Supervisor): Promise<Health> {
@@ -101,5 +112,7 @@ export async function health(cfg: Config, supervisor: Supervisor): Promise<Healt
     codesigningIdentities,
     warnings,
     supervisorProblems: supervisor.problems(),
+    alwaysOn: cfg.cluster.alwaysOn ?? !(await batteryPresent()),
+    alerts: cfg.alerts.enabled,
   };
 }

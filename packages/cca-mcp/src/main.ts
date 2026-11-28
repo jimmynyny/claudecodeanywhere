@@ -199,17 +199,23 @@ server.registerTool(
   'cluster_action',
   {
     title: 'Act on another Mac, or upgrade all of them',
-    description: 'action="upgrade_all": upgrade CCA on every reachable Mac and then on this one (this agent restarts afterwards). With machine set: "upgrade" upgrades CCA on that Mac, "restart_orchestrator" restarts its Orchestrator (conversation kept), "recheck" makes its agent check the Claude login again and retry at once. A Mac that is signed out of Claude cannot be signed in from here; someone must do that at the Mac.',
+    description: 'action="upgrade_all": upgrade CCA on every reachable Mac and then on this one (this agent restarts afterwards). With machine set: "upgrade" upgrades CCA on that Mac, "restart_orchestrator" restarts its Orchestrator (conversation kept), "recheck" makes its agent check the Claude login again and retry at once. Signing another Mac in to Claude takes two calls: "signin_start" returns a link; give the link to the user, who opens it in any browser (the phone works), signs in, and sends back the code that the page shows; then "signin_code" with that code completes the login on that Mac and starts its Orchestrator. The login must be for the same account that Mac had before, or it is undone.',
     inputSchema: {
-      action: z.enum(['upgrade_all', 'upgrade', 'restart_orchestrator', 'recheck']),
+      action: z.enum(['upgrade_all', 'upgrade', 'restart_orchestrator', 'recheck', 'signin_start', 'signin_code']),
       machine: z.string().optional().describe('CCA machine name from cluster_status; required unless action is upgrade_all'),
+      code: z.string().optional().describe('For signin_code: the code that the sign-in page showed'),
     },
   },
-  ({ action, machine }) =>
+  ({ action, machine, code }) =>
     wrap(async () => {
       if (action === 'upgrade_all') return call('POST', '/api/cluster/upgrade', {});
       if (!machine) throw new Error('machine is required for this action');
       const m = encodeURIComponent(machine);
+      if (action === 'signin_start') return call('POST', `/api/cluster/${m}/signin/start`, {});
+      if (action === 'signin_code') {
+        if (!code) throw new Error('code is required for signin_code');
+        return call('POST', `/api/cluster/${m}/signin/code`, { code });
+      }
       const path = action === 'upgrade' ? 'upgrade' : action === 'recheck' ? 'recheck' : 'orchestrator/restart';
       return call('POST', `/api/cluster/${m}/${path}`, {});
     }),

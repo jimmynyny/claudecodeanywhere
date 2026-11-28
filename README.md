@@ -279,6 +279,9 @@ that were running in it are lost, so the Orchestrator confirms first if it is bu
 | `menuBar` | `true` | Build and run the menu bar icon. |
 | `cluster.enabled` | `true` | Stay in contact with the other Macs over Tailscale (see "The cluster"). |
 | `cluster.port` | `7778` | Port on the Tailscale address; the same on every Mac. |
+| `cluster.alwaysOn` | `null` | Whether the other Macs should raise an alert when this one goes offline. `null` means yes unless the Mac has a battery. |
+| `alerts.enabled` | `true` | Send a phone push when a Mac in the cluster needs attention. |
+| `watchers` | `[]` | Outside event sources whose events are forwarded to sessions (see "Watchers"). |
 
 Restart after editing: `launchctl kickstart -k gui/$(id -u)/com.claudecodeanywhere.agent`.
 
@@ -381,17 +384,60 @@ which Macs of the same owner are connected and asks each one for its status.
   LAN or the internet. It answers only requests that come from a Tailscale address of a device
   that belongs to the same Tailscale user. Tailscale authenticates those addresses, so there is
   no key to distribute. Anything on one of your own tailnet devices can therefore ask a Mac for
-  its status and for the four actions below, and nothing else.
+  its status and for the actions below, and nothing else.
 - A peer can ask a Mac to: report its status, check its Claude login again, restart its
-  Orchestrator, and upgrade CCA from GitHub.
+  Orchestrator, upgrade CCA from GitHub, and start or finish a Claude sign-in (see below).
 - The menu bar icon lists the other Macs under "Other Macs", each with a submenu of details and
   actions, and turns red when any connected Mac has a problem. A Mac that is asleep or switched
   off is listed as offline and does not change the icon.
 - The Orchestrator has the same view through `cluster_status` and acts through `cluster_action`.
 - A Mac appears in the list once its agent has answered at least once.
 
-Not possible from another Mac yet: signing a Mac in to Claude. That still has to be done at the
-Mac itself. Set `cluster.enabled` to `false` in the config to switch all of this off on a Mac.
+Set `cluster.enabled` to `false` in the config to switch all of this off on a Mac.
+
+**Signing a Mac in from somewhere else.** A Mac whose Claude login has expired can be signed in
+without anyone sitting at it. In the menu bar icon of another Mac, open the signed-out Mac's
+submenu and choose **Sign It In to Claude…**: your browser opens Claude's sign-in page, the page
+shows a code, and you paste the code into the dialog. From the phone, tell any Orchestrator
+"sign the Mini in": it gives you the link, you sign in and send back the code. The signed-out
+Mac runs `claude auth login` itself, so the login lands in its own keychain. The account must be
+the one that Mac had before; a sign-in with a different account is undone at once. A Mac that
+CCA has never seen signed in must be signed in at the Mac the first time.
+
+**Phone alerts.** When a Mac stays signed out, loses its Orchestrator, stops answering, or (for
+a Mac without a battery) goes offline for ten minutes, one healthy Mac sends a push to your
+phone. The agent cannot send a push itself, so it starts a short session named "CCA Alert: …"
+that sends it and is stopped five minutes later. An alert repeats after twelve hours if nothing
+changed. `curl -X POST localhost:7777/api/alerts/test` sends a test push. Set `alerts.enabled`
+to `false` to switch alerts off; set `cluster.alwaysOn` to say explicitly whether a Mac is
+expected to be on all the time.
+
+### Watchers: forwarding outside events to sessions
+
+A watcher is a command of yours that runs forever and prints one JSON object per line when
+something happens that a session should react to: a reply in an issue tracker, a failed
+deployment, a new file in a folder. Each event names a project. The agent finds the CCA session
+in the folder of that name on this Mac and types a short message into it, which also wakes an
+idle session. Nothing is configured by default; add entries to `watchers` in the config:
+
+```json
+"watchers": [
+  {
+    "name": "tracker",
+    "command": "my-tracker watch --json",
+    "projectField": "project",
+    "sessionField": "session",
+    "message": "New reply on item {id} in the tracker. Read it and act on it."
+  }
+]
+```
+
+`{field}` in the message is replaced by that field of the event. Project and folder names are
+compared without regard to case or punctuation. When a folder has several sessions, the one
+named by `sessionField` gets the event, otherwise the one that has been running longest. A
+session that is busy or is showing a permission question is left alone until it is idle (for up
+to 30 minutes). An event for a project with no session on this Mac is dropped. Only sessions
+that CCA started with a first prompt can be reached this way.
 
 ## Upgrading
 
@@ -442,6 +488,9 @@ packages/agent/src/
   tmux.ts          tmux helpers
   health.ts        health checks and warnings
   cluster.ts       peers over Tailscale: discovery, the peer listener, forwarding actions
+  signin.ts        sign this Mac in to Claude from another device (link out, code back)
+  alerts.ts        phone push when a Mac in the cluster needs attention
+  watchers.ts      forward events from outside commands to the session of their project
   jobs.ts          step-by-step job progress
   config.ts        config file and paths
   state.ts         agent-started server records

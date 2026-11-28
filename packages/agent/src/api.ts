@@ -15,9 +15,14 @@ import * as upgradeMod from './upgrade.ts';
 import { saveConfig } from './config.ts';
 import { log } from './log.ts';
 import { ClusterError, type Cluster } from './cluster.ts';
+import * as signin from './signin.ts';
+import type { Alerts } from './alerts.ts';
+import type { Watchers } from './watchers.ts';
 
 export interface Deps {
   cluster: Cluster;
+  alerts: Alerts;
+  watchers: Watchers;
   cfg: Config;
   servers: ServerManager;
   projects: Projects;
@@ -59,7 +64,7 @@ function bool(v: unknown, fallback: boolean): boolean {
   return typeof v === 'boolean' ? v : fallback;
 }
 
-type Core = Omit<Deps, 'cluster'>;
+type Core = Omit<Deps, 'cluster' | 'alerts' | 'watchers'>;
 
 /** The full status of this Mac: what /api/status returns and what peers in the cluster are shown. */
 export async function fullStatus(d: Core): Promise<Record<string, unknown>> {
@@ -97,6 +102,13 @@ export async function restartOrchestrator(d: Core): Promise<Record<string, unkno
   return { machine: d.cfg.machineName, restarted: true, name: view.name, link: view.link };
 }
 
+/** Finish a sign-in with the code from the browser, then bring the Orchestrator back at once. */
+export async function signInCode(d: Core, code: string, requestedBy: string): Promise<Record<string, unknown>> {
+  const result = await signin.submit(code, requestedBy);
+  const after = await recheck(d);
+  return { ...result, ...after };
+}
+
 export function createApi(d: Deps): http.Server {
   const routes: Route[] = [
     compile('GET', '/api/status', async () => fullStatus(d)),
@@ -108,6 +120,15 @@ export function createApi(d: Deps): http.Server {
       return { peers, self: { machine: d.cfg.machineName, result: await upgradeMod.upgrade({ restart: true }) } };
     }),
     compile('POST', '/api/cluster/:machine/upgrade', async ({ params }) => d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/upgrade')),
+    // Sends one real push to the phone, to check that alerts can get through from this Mac.
+    compile('POST', '/api/alerts/test', async ({ body }) => d.alerts.send(str(body.text) ?? `test alert from ${d.cfg.machineName}`)),
+    compile('GET', '/api/watchers', async () => d.watchers.status()),
+    // Remote sign-in: start returns a link for any browser; code completes it on that Mac.
+    compile('POST', '/api/signin/start', async () => signin.start('this Mac')),
+    compile('POST', '/api/signin/code', async ({ body }) => signInCode(d, str(body.code) ?? '', 'this Mac')),
+    compile('POST', '/api/cluster/:machine/signin/start', async ({ params }) => d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/signin/start')),
+    compile('POST', '/api/cluster/:machine/signin/code', async ({ params, body }) =>
+      d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/signin/code', { code: str(body.code) ?? '' })),
     compile('POST', '/api/cluster/:machine/orchestrator/restart', async ({ params }) => d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/orchestrator/restart')),
     compile('POST', '/api/cluster/:machine/recheck', async ({ params }) => d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/recheck')),
     compile('GET', '/api/config', async () => d.cfg),
@@ -248,7 +269,7 @@ export function createApi(d: Deps): http.Server {
       const result = await route.handler({ params, query: url.searchParams, body });
       send(200, result ?? {});
     } catch (e) {
-      const status = e instanceof ApiError || e instanceof github.GitHubUnavailable || e instanceof ClusterError ? e.status : 500;
+      const status = e instanceof ApiError || e instanceof github.GitHubUnavailable || e instanceof ClusterError || e instanceof signin.SignInError ? e.status : 500;
       const message = e instanceof Error ? e.message : String(e);
       if (status >= 500) log('error', `${method} ${url.pathname} failed`, e);
       send(status, { error: message });

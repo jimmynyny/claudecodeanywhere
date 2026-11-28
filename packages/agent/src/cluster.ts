@@ -52,6 +52,8 @@ export interface PeerView {
   error: string | null;
   /** The peer's own /api/status answer, when reachable. */
   status: Record<string, unknown> | null;
+  /** The peer said, when last reachable, that it is meant to be on all the time. */
+  alwaysOn: boolean;
 }
 
 export interface ClusterView {
@@ -66,11 +68,14 @@ export interface ClusterActions {
   restartOrchestrator: () => Promise<unknown>;
   recheck: () => Promise<unknown>;
   upgrade: () => Promise<unknown>;
+  signInStart: (requestedBy: string) => Promise<unknown>;
+  signInCode: (code: string, requestedBy: string) => Promise<unknown>;
 }
 
 interface Known {
   machine: string;
   lastSeen: number;
+  alwaysOn?: boolean;
 }
 
 export class Cluster {
@@ -119,12 +124,12 @@ export class Cluster {
   }
 
   /** Ask a peer to do something. `name` is its CCA machine name or its Tailscale name. */
-  async forward(name: string, method: string, peerPath: string): Promise<unknown> {
+  async forward(name: string, method: string, peerPath: string, body?: unknown): Promise<unknown> {
     const want = name.toLowerCase();
     const peer = [...this.peers.values()].find((p) => p.machine.toLowerCase() === want || p.tailscaleName.toLowerCase() === want || p.tailscaleName.toLowerCase().split('.')[0] === want);
     if (!peer) throw new ClusterError(404, `No Mac named "${name}" in the cluster. Known: ${[...this.peers.values()].map((p) => p.machine).join(', ') || 'none'}`);
     if (!peer.online) throw new ClusterError(503, `${peer.machine} is not connected to Tailscale right now (asleep, off, or signed out of Tailscale).`);
-    return this.request(peer.ip, method, peerPath, ACTION_TIMEOUT_MS);
+    return this.request(peer.ip, method, peerPath, ACTION_TIMEOUT_MS, body);
   }
 
   /** Upgrade every reachable peer. The caller upgrades this Mac afterwards, since that restarts this agent. */
@@ -166,6 +171,7 @@ export class Cluster {
             lastSeen: known?.lastSeen ?? null,
             error: null,
             status: null,
+            alwaysOn: known?.alwaysOn === true,
           };
           if (node.online) {
             try {
@@ -175,7 +181,8 @@ export class Cluster {
               view.machine = typeof status.machine === 'string' ? status.machine : view.machine;
               view.lastSeen = Date.now();
               if (!known || known.machine !== view.machine) log('info', `cluster: ${view.machine} answered at ${node.ip} (${node.dnsName})`);
-              this.known[node.dnsName] = { machine: view.machine, lastSeen: view.lastSeen };
+              view.alwaysOn = status.alwaysOn === true;
+              this.known[node.dnsName] = { machine: view.machine, lastSeen: view.lastSeen, alwaysOn: view.alwaysOn };
             } catch (e) {
               view.error = e instanceof Error ? e.message : String(e);
               if (!known) return; // a device that never ran CCA: not part of the cluster
@@ -265,7 +272,7 @@ export class Cluster {
         log('warn', `cluster: refused ${req.method} ${req.url} from ${from || 'unknown'} (not one of this owner's Tailscale devices)`);
         return send(403, { error: 'not a device of this Tailscale owner' });
       }
-      req.resume();
+      const body = await readBody(req);
       const route = `${req.method} ${(req.url ?? '').split('?')[0]}`;
       if (route === 'GET /peer/status') return send(200, await this.actions.status());
       if (route === 'POST /peer/recheck') {
@@ -276,6 +283,8 @@ export class Cluster {
         log('info', `cluster: Orchestrator restart requested by ${from}`);
         return send(200, await this.actions.restartOrchestrator());
       }
+      if (route === 'POST /peer/signin/start') return send(200, await this.actions.signInStart(`peer ${from}`));
+      if (route === 'POST /peer/signin/code') return send(200, await this.actions.signInCode(typeof body.code === 'string' ? body.code : '', `peer ${from}`));
       if (route === 'POST /peer/upgrade') {
         log('info', `cluster: upgrade requested by ${from}`);
         return send(200, await this.actions.upgrade());
@@ -287,10 +296,15 @@ export class Cluster {
     }
   }
 
-  private async request(ip: string, method: string, peerPath: string, timeoutMs: number): Promise<unknown> {
+  private async request(ip: string, method: string, peerPath: string, timeoutMs: number, body?: unknown): Promise<unknown> {
     let res: Response;
     try {
-      res = await fetch(`http://${ip}:${this.cfg.cluster.port}${peerPath}`, { method, signal: AbortSignal.timeout(timeoutMs) });
+      res = await fetch(`http://${ip}:${this.cfg.cluster.port}${peerPath}`, {
+        method,
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
     } catch (e) {
       const cause = (e as { cause?: { code?: string } }).cause?.code;
       const name = (e as Error).name;
@@ -299,18 +313,38 @@ export class Cluster {
       throw new ClusterError(502, cause ?? (e as Error).message);
     }
     const text = await res.text();
-    let body: unknown = null;
+    let answer: unknown = null;
     try {
-      body = JSON.parse(text);
+      answer = JSON.parse(text);
     } catch {
       // not JSON: something other than a CCA agent is on that port
     }
-    if (!res.ok || body === null || typeof body !== 'object') {
-      const msg = body && typeof body === 'object' && typeof (body as { error?: unknown }).error === 'string' ? (body as { error: string }).error : `unexpected answer (HTTP ${res.status})`;
+    if (!res.ok || answer === null || typeof answer !== 'object') {
+      const msg = answer && typeof answer === 'object' && typeof (answer as { error?: unknown }).error === 'string' ? (answer as { error: string }).error : `unexpected answer (HTTP ${res.status})`;
       throw new ClusterError(res.ok ? 502 : res.status, msg);
     }
-    return body;
+    return answer;
   }
+}
+
+function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size <= 16_384) chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        const v = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as unknown;
+        resolve(v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
+      } catch {
+        resolve({});
+      }
+    });
+    req.on('error', () => resolve({}));
+  });
 }
 
 export class ClusterError extends Error {

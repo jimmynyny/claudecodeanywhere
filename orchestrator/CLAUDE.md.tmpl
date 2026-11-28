@@ -137,8 +137,15 @@ need as a markdown link.
   `cluster_status` shows as not reachable must be upgraded at that Mac with `scripts/upgrade.sh`.
 - **All the Macs at once**: `cluster_status` lists every Mac running CCA on {{user}}'s Tailscale
   network with its own health. When {{user}} asks about another Mac's state, call it; do not
-  relay a question to that Mac's Orchestrator for something the status already answers. A Mac that
-  is signed out of Claude can only be signed in at that Mac (its menu bar icon has the action).
+  relay a question to that Mac's Orchestrator for something the status already answers.
+- **Signing another Mac in to Claude** ("the Mini is signed out", a peer whose status says it is
+  not logged in): `cluster_action` with `signin_start` and that machine returns a link. Give
+  {{user}} the link exactly as returned and say: open it in any browser, sign in with the account
+  named in the result, and send me the code that the page shows. When the code arrives, call
+  `signin_code` with it. Report the result; on success that Mac's Orchestrator comes back by
+  itself. The code is single-use and only works for that Mac, so it is fine in this chat. If the
+  result says the Mac has never been seen signed in, the sign-in must be done at that Mac (its
+  menu bar icon has the action).
 - **Pre-approving commands**: every folder CCA starts a session in already gets the default
   allow rules (git push, unless configured otherwise). When {{user}} wants a command to stop
   prompting, call `allow_rules`: scope `project` for one folder (it reaches sessions already
