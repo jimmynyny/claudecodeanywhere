@@ -96,7 +96,7 @@ export interface SessionRow {
 
 /** Everything that runs on this Mac, one row per conversation, for the menu bar and for peers. */
 function sessionList(d: Core, snap: Awaited<ReturnType<ServerManager['snapshot']>>): SessionRow[] {
-  const rows: SessionRow[] = [];
+  let rows: SessionRow[] = [];
   const projectOf = (folder: string) => (folder === orchestrator.ORCH_DIR ? 'Orchestrator' : path.basename(folder));
   for (const v of [...snap.servers, ...snap.handoffSessions]) {
     if (v.state !== 'running' || v.folder === ALERT_DIR) continue;
@@ -104,6 +104,10 @@ function sessionList(d: Core, snap: Awaited<ReturnType<ServerManager['snapshot']
     for (const s of v.sessions) rows.push({ project: projectOf(v.folder), name: s.name, link: s.link ?? v.link, status: s.status, waitingFor: s.waitingFor });
   }
   for (const s of snap.standaloneSessions) rows.push({ project: path.basename(s.cwd), name: s.name, link: s.link, status: s.status, waitingFor: s.waitingFor });
+  // A project server with no conversation open is only worth a row when nothing else runs in that
+  // project; next to a real conversation it looks like a second session.
+  const active = new Set(rows.filter((r) => r.status !== null).map((r) => r.project));
+  rows = rows.filter((r) => r.status !== null || !active.has(r.project));
   return rows.sort((a, b) => a.project.localeCompare(b.project, undefined, { sensitivity: 'base' }) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
 
