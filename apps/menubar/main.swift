@@ -25,6 +25,57 @@ func agentPort() -> Int {
 
 enum Level: Int { case ok, warning, problem }
 
+/// One conversation that runs on a Mac.
+struct SessionRow {
+    var project: String
+    var name: String
+    var link: String?
+    var status: String?
+    var waitingFor: String?
+    var title = ""
+
+    var waiting: Bool { waitingFor != nil }
+
+    /// Rows for the menu, sorted by title. A project with one conversation is shown by its
+    /// folder name; when it has several, each also shows what tells it apart.
+    static func list(_ raw: [[String: Any]], machine: String) -> [SessionRow] {
+        var rows = raw.map { j in
+            SessionRow(project: j["project"] as? String ?? "?", name: j["name"] as? String ?? "",
+                       link: j["link"] as? String, status: j["status"] as? String, waitingFor: j["waitingFor"] as? String)
+        }
+        var perProject: [String: Int] = [:]
+        for r in rows { perProject[r.project.lowercased(), default: 0] += 1 }
+        for i in rows.indices {
+            let r = rows[i]
+            if perProject[r.project.lowercased()] == 1 { rows[i].title = r.project; continue }
+            // Strip what every CCA name carries, then the project name itself.
+            var detail = r.name
+            if detail.hasPrefix("CCA ") { detail.removeFirst(4) }
+            if detail.hasSuffix(" (\(machine))") { detail.removeLast(machine.count + 3) }
+            let keyed = { (t: String) in t.lowercased().filter { $0.isLetter || $0.isNumber } }
+            if keyed(detail).hasPrefix(keyed(r.project)) {
+                var rest = Substring(detail)
+                var need = keyed(r.project).count
+                while need > 0, let c = rest.first { if c.isLetter || c.isNumber { need -= 1 }; rest.removeFirst() }
+                detail = rest.trimmingCharacters(in: CharacterSet(charactersIn: " :-_."))
+            }
+            rows[i].title = detail.isEmpty ? r.project : "\(r.project): \(detail)"
+        }
+        return rows.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    }
+
+    var statusText: String {
+        if let waitingFor { return "Waiting on you: \(waitingFor)" }
+        switch status {
+        case "busy": return "Working"
+        case "shell": return "Running a command"
+        case "idle": return "Idle"
+        case .none: return "Ready; no conversation open yet"
+        default: return status ?? ""
+        }
+    }
+}
+
 /// What the icon and the menu show, worked out from the agent's /api/status answer.
 struct State {
     var level: Level = .problem
@@ -39,6 +90,8 @@ struct State {
     var needsRemoteControl = false
     var warnings: [String] = []
     var versionLine = ""
+    var sessions: [SessionRow] = []
+    var waitingCount: Int { sessions.filter { $0.waiting }.count }
 
     static func agentDown() -> State {
         var s = State()
@@ -54,6 +107,7 @@ struct State {
         let login = j["login"] as? [String: Any] ?? [:]
         s.loggedIn = login["loggedIn"] as? Bool ?? false
         s.warnings = j["warnings"] as? [String] ?? []
+        s.sessions = SessionRow.list(j["sessionList"] as? [[String: Any]] ?? [], machine: s.machine)
         s.needsRemoteControl = s.warnings.contains { $0.contains("Remote Control has not been enabled") }
 
         if s.loggedIn {
@@ -128,6 +182,10 @@ struct Peer {
     }
 
     var summary: String {
+        if let state, reachable, state.level == .ok {
+            let n = state.sessions.count, w = state.waitingCount
+            return (n == 1 ? "1 session" : "\(n) sessions") + (w > 0 ? ", \(w) waiting on you" : "")
+        }
         if let state, reachable { return state.level == .ok ? "running" : state.headline.replacingOccurrences(of: " on this Mac", with: "") }
         if online { return "the CCA agent is not answering" }
         guard let lastSeen else { return "offline" }
@@ -197,7 +255,7 @@ func notify(_ title: String, _ body: String) {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     var state = State()
     var peers: [Peer] = []
@@ -287,7 +345,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 image?.isTemplate = true
             }
             button.image = image
-            if image == nil { button.title = overallLevel == .ok ? "CCA" : "CCA!" }
+            let waiting = state.waitingCount + peers.reduce(0) { $0 + (($1.reachable ? $1.state?.waitingCount : nil) ?? 0) }
+            button.imagePosition = .imageLeading
+            button.title = image == nil ? (overallLevel == .ok ? "CCA" : "CCA!") : (waiting > 0 ? " \(waiting)" : "")
             button.toolTip = "Claude Code Anywhere: \(overallHeadline)"
         }
 
@@ -311,6 +371,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addAction("Restart the Agent", #selector(restartAgent), enabled: busy == nil)
         }
         if state.agentUp {
+            menu.addItem(.separator())
+            addSessions(state.sessions, heading: "Running on This Mac", to: menu)
             menu.addItem(.separator())
             addInfo("Other Macs", bold: true)
             if let clusterProblem { addInfo("⚠︎ " + clusterProblem) }
@@ -348,6 +410,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for w in st.warnings where !w.contains("Claude Code is not logged in") { addInfo("⚠︎ " + w, to: sub) }
             if !st.versionLine.isEmpty { addInfo(st.versionLine, to: sub) }
             sub.addItem(.separator())
+            addSessions(st.sessions, heading: "Running There", to: sub)
+            sub.addItem(.separator())
             if let link = st.orchestratorLink { addAction("Open Its Orchestrator", #selector(openLink(_:)), to: sub, object: link) }
             addAction(st.orchestratorUp ? "Restart Its Orchestrator" : "Start Its Orchestrator", #selector(restartPeerOrchestrator(_:)), enabled: st.loggedIn && busy == nil, to: sub, object: peer.machine)
             addAction(st.loggedIn ? "Sign It In to Claude Again…" : "Sign It In to Claude…", #selector(signInPeer(_:)), enabled: busy == nil, to: sub, object: peer.machine)
@@ -361,6 +425,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         it.submenu = sub
         return it
+    }
+
+    /// The conversations on one Mac, by name. Clicking one opens it in Claude. A marker shows
+    /// its state: an orange bubble when it waits on you, dots while it works, a ring when idle.
+    func addSessions(_ rows: [SessionRow], heading: String, to target: NSMenu) {
+        let waiting = rows.filter { $0.waiting }.count
+        addInfo(heading + (waiting > 0 ? " (\(waiting) waiting on you)" : ""), bold: true, to: target)
+        if rows.isEmpty { addInfo("Nothing is running", to: target); return }
+        for row in rows {
+            let it = NSMenuItem(title: row.title, action: #selector(openLink(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = row.link
+            it.isEnabled = row.link != nil
+            it.toolTip = "\(row.name): \(row.statusText)"
+            let (symbol, color): (String, NSColor) = {
+                if row.waiting { return ("exclamationmark.bubble.fill", .systemOrange) }
+                switch row.status {
+                case "busy", "shell": return ("ellipsis.circle.fill", .systemBlue)
+                default: return ("circle", .tertiaryLabelColor)
+                }
+            }()
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: row.statusText)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color])) {
+                img.isTemplate = false
+                it.image = img
+            }
+            if row.waiting {
+                let t = NSMutableAttributedString(string: row.title)
+                t.append(NSAttributedString(string: "  waiting on you", attributes: [.foregroundColor: NSColor.systemOrange]))
+                it.attributedTitle = t
+            }
+            target.addItem(it)
+        }
     }
 
     func addInfo(_ text: String, bold: Bool = false, to target: NSMenu? = nil) {
@@ -562,9 +659,11 @@ if CommandLine.arguments.contains("--print-state") {
         print(s.orchestratorLine)
         if s.agentUp { print(s.loginLine) }
         s.warnings.forEach { print("warning: \($0)") }
+        s.sessions.forEach { print("session: \($0.title) [\($0.statusText)]\($0.link == nil ? " (no link)" : "")") }
         if let problem = json?["problem"] as? String { print("cluster: \(problem)") }
         for p in (json?["peers"] as? [[String: Any]] ?? []).map(Peer.init) {
             print("peer \(p.machine): level=\(p.level.map { "\($0)" } ?? "none") \(p.summary)")
+            p.state?.sessions.forEach { print("  session: \($0.title) [\($0.statusText)]") }
         }
         sem.signal()
     }.resume()

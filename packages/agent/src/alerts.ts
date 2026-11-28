@@ -15,7 +15,7 @@ import type { PeerView } from './cluster.ts';
 import type { ServerManager } from './servers.ts';
 import { log } from './log.ts';
 
-const ALERT_DIR = path.join(APP_DIR, 'alerts');
+export const ALERT_DIR = path.join(APP_DIR, 'alerts');
 const SENT_FILE = path.join(APP_DIR, 'alerts.json');
 const REPEAT_MS = 12 * 60 * 60_000;
 const SESSION_LIFETIME_MS = 5 * 60_000;
@@ -98,6 +98,7 @@ export class Alerts {
 
   /** Called once a minute with a fresh view of the cluster. */
   async tick(selfStatus: Status, peers: PeerView[], now = Date.now()): Promise<void> {
+    await this.sweep(now);
     if (!this.cfg.alerts.enabled) return;
     const self = { machine: this.cfg.machineName, status: selfStatus };
     const current = conditions(self, peers);
@@ -125,6 +126,23 @@ export class Alerts {
       } catch (e) {
         log('warn', 'could not save the alert record', e);
       }
+    }
+  }
+
+  /** Stop alert sessions that outlived their purpose (their stop timer is lost when the agent restarts). */
+  private async sweep(now: number): Promise<void> {
+    try {
+      const snap = await this.servers.snapshot();
+      for (const v of snap.handoffSessions) {
+        if (v.folder !== ALERT_DIR || !v.tmuxSession) continue;
+        const started = v.sessions[0]?.startedAt ?? 0;
+        if (now - started > SESSION_LIFETIME_MS + 60_000) {
+          await this.servers.stopSession(v.tmuxSession);
+          log('info', 'stopped a leftover alert session', { tmuxSession: v.tmuxSession });
+        }
+      }
+    } catch (e) {
+      log('warn', 'could not sweep alert sessions', e);
     }
   }
 

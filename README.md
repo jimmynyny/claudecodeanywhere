@@ -149,7 +149,15 @@ this Mac's CCA and offers those fixes.
 | Red warning triangle | CCA is not usable from your phone: Claude is signed out, Remote Control has not been enabled, the Orchestrator is not running, or the agent is down. A notification is shown when this starts. |
 
 The menu lists the Orchestrator's state, the Claude login (with the date until which it is
-valid, when Claude Code reports one) and every warning from the agent. Its actions:
+valid, when Claude Code reports one) and every warning from the agent.
+
+Under **Running on This Mac** it lists every conversation on this Mac, sorted by name. Clicking
+one opens it in Claude. Each has a marker: an orange bubble and the words "waiting on you" when
+it has stopped to ask you something, blue dots while it works, a grey ring when it is idle. The
+submenu of each other Mac has the same list for that Mac, and the number of conversations that
+wait on you, on any Mac, is shown next to the icon in the menu bar.
+
+Its actions:
 
 - **Sign In to Claude Again…** opens a Terminal window that runs `claude auth login` and then
   tells the agent to start the Orchestrator at once.

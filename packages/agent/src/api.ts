@@ -16,7 +16,7 @@ import { saveConfig } from './config.ts';
 import { log } from './log.ts';
 import { ClusterError, type Cluster } from './cluster.ts';
 import * as signin from './signin.ts';
-import type { Alerts } from './alerts.ts';
+import { ALERT_DIR, type Alerts } from './alerts.ts';
 import type { Watchers } from './watchers.ts';
 
 export interface Deps {
@@ -72,6 +72,7 @@ export async function fullStatus(d: Core): Promise<Record<string, unknown>> {
   const orch = snap.servers.find((s) => s.folder === orchestrator.ORCH_DIR && s.state === 'running') ?? null;
   return {
     ...h,
+    sessionList: sessionList(d, snap),
     orchestrator: orch ? { link: orch.link, sessions: orch.sessions.length, name: orch.name } : null,
     runningServers: snap.servers.filter((s) => s.state === 'running').length,
     handoffSessions: snap.handoffSessions.length,
@@ -80,6 +81,30 @@ export async function fullStatus(d: Core): Promise<Record<string, unknown>> {
     allowRules: d.cfg.allowRules,
     version: await upgradeMod.versionInfo(),
   };
+}
+
+export interface SessionRow {
+  /** Folder name of the project, or "Orchestrator". */
+  project: string;
+  name: string;
+  link: string | null;
+  /** idle, busy, shell, or null for a server with no conversation open. */
+  status: string | null;
+  /** Set when the session has stopped to ask the user something (a permission, a question). */
+  waitingFor: string | null;
+}
+
+/** Everything that runs on this Mac, one row per conversation, for the menu bar and for peers. */
+function sessionList(d: Core, snap: Awaited<ReturnType<ServerManager['snapshot']>>): SessionRow[] {
+  const rows: SessionRow[] = [];
+  const projectOf = (folder: string) => (folder === orchestrator.ORCH_DIR ? 'Orchestrator' : path.basename(folder));
+  for (const v of [...snap.servers, ...snap.handoffSessions]) {
+    if (v.state !== 'running' || v.folder === ALERT_DIR) continue;
+    if (v.sessions.length === 0) rows.push({ project: projectOf(v.folder), name: v.name, link: v.link, status: null, waitingFor: null });
+    for (const s of v.sessions) rows.push({ project: projectOf(v.folder), name: s.name, link: s.link ?? v.link, status: s.status, waitingFor: s.waitingFor });
+  }
+  for (const s of snap.standaloneSessions) rows.push({ project: path.basename(s.cwd), name: s.name, link: s.link, status: s.status, waitingFor: s.waitingFor });
+  return rows.sort((a, b) => a.project.localeCompare(b.project, undefined, { sensitivity: 'base' }) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
 
 /** Check the login again and retry everything now. Used after a sign-in. */
