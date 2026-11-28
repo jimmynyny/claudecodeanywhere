@@ -186,6 +186,36 @@ server.registerTool(
 );
 
 server.registerTool(
+  'cluster_status',
+  {
+    title: 'Status of every Mac that runs CCA',
+    description: 'Every Mac running CCA on the same Tailscale network: whether it is connected, whether its agent answers, and its own status (Claude login, Orchestrator, warnings, CCA version). Use it for "how are all my Macs", "is the Mini up", "which Macs need an upgrade". A Mac listed as online but not reachable has a stopped agent or an older CCA.',
+    inputSchema: {},
+  },
+  () => wrap(() => call('GET', '/api/cluster')),
+);
+
+server.registerTool(
+  'cluster_action',
+  {
+    title: 'Act on another Mac, or upgrade all of them',
+    description: 'action="upgrade_all": upgrade CCA on every reachable Mac and then on this one (this agent restarts afterwards). With machine set: "upgrade" upgrades CCA on that Mac, "restart_orchestrator" restarts its Orchestrator (conversation kept), "recheck" makes its agent check the Claude login again and retry at once. A Mac that is signed out of Claude cannot be signed in from here; someone must do that at the Mac.',
+    inputSchema: {
+      action: z.enum(['upgrade_all', 'upgrade', 'restart_orchestrator', 'recheck']),
+      machine: z.string().optional().describe('CCA machine name from cluster_status; required unless action is upgrade_all'),
+    },
+  },
+  ({ action, machine }) =>
+    wrap(async () => {
+      if (action === 'upgrade_all') return call('POST', '/api/cluster/upgrade', {});
+      if (!machine) throw new Error('machine is required for this action');
+      const m = encodeURIComponent(machine);
+      const path = action === 'upgrade' ? 'upgrade' : action === 'recheck' ? 'recheck' : 'orchestrator/restart';
+      return call('POST', `/api/cluster/${m}/${path}`, {});
+    }),
+);
+
+server.registerTool(
   'rename_session',
   {
     title: 'Rename a CCA session or server (restart that keeps the conversation)',

@@ -14,8 +14,10 @@ import * as github from './github.ts';
 import * as upgradeMod from './upgrade.ts';
 import { saveConfig } from './config.ts';
 import { log } from './log.ts';
+import { ClusterError, type Cluster } from './cluster.ts';
 
 export interface Deps {
+  cluster: Cluster;
   cfg: Config;
   servers: ServerManager;
   projects: Projects;
@@ -57,22 +59,57 @@ function bool(v: unknown, fallback: boolean): boolean {
   return typeof v === 'boolean' ? v : fallback;
 }
 
+type Core = Omit<Deps, 'cluster'>;
+
+/** The full status of this Mac: what /api/status returns and what peers in the cluster are shown. */
+export async function fullStatus(d: Core): Promise<Record<string, unknown>> {
+  const [h, snap] = await Promise.all([health(d.cfg, d.supervisor), d.servers.snapshot()]);
+  const orch = snap.servers.find((s) => s.folder === orchestrator.ORCH_DIR && s.state === 'running') ?? null;
+  return {
+    ...h,
+    orchestrator: orch ? { link: orch.link, sessions: orch.sessions.length, name: orch.name } : null,
+    runningServers: snap.servers.filter((s) => s.state === 'running').length,
+    handoffSessions: snap.handoffSessions.length,
+    sessions: snap.servers.reduce((n, s) => n + s.sessions.length, 0) + snap.handoffSessions.length + snap.standaloneSessions.length,
+    pinned: d.cfg.pinned,
+    allowRules: d.cfg.allowRules,
+    version: await upgradeMod.versionInfo(),
+  };
+}
+
+/** Check the login again and retry everything now. Used after a sign-in. */
+export async function recheck(d: Core): Promise<Record<string, unknown>> {
+  await d.supervisor.recheck();
+  const h = await health(d.cfg, d.supervisor);
+  return { machine: d.cfg.machineName, loggedIn: h.login.loggedIn, orchestrator: (await d.servers.running(orchestrator.ORCH_DIR)) ? 'running' : 'not running', warnings: h.warnings };
+}
+
+export async function restartOrchestrator(d: Core): Promise<Record<string, unknown>> {
+  if (!d.cfg.orchestrator.enabled) throw new ApiError(409, 'The Orchestrator is disabled in the config');
+  log('info', 'orchestrator restart requested');
+  await d.servers.stop(orchestrator.ORCH_DIR);
+  await d.supervisor.recheck();
+  const view = await d.servers.running(orchestrator.ORCH_DIR);
+  if (!view) {
+    const p = d.supervisor.problems().find((x) => x.key === 'orchestrator');
+    throw new ApiError(503, `The Orchestrator did not come back: ${p?.lastError ?? 'see the agent log'}`);
+  }
+  return { machine: d.cfg.machineName, restarted: true, name: view.name, link: view.link };
+}
+
 export function createApi(d: Deps): http.Server {
   const routes: Route[] = [
-    compile('GET', '/api/status', async () => {
-      const [h, snap] = await Promise.all([health(d.cfg, d.supervisor), d.servers.snapshot()]);
-      const orch = snap.servers.find((s) => s.folder === orchestrator.ORCH_DIR && s.state === 'running') ?? null;
-      return {
-        ...h,
-        orchestrator: orch ? { link: orch.link, sessions: orch.sessions.length, name: orch.name } : null,
-        runningServers: snap.servers.filter((s) => s.state === 'running').length,
-        handoffSessions: snap.handoffSessions.length,
-        sessions: snap.servers.reduce((n, s) => n + s.sessions.length, 0) + snap.handoffSessions.length + snap.standaloneSessions.length,
-        pinned: d.cfg.pinned,
-        allowRules: d.cfg.allowRules,
-        version: await upgradeMod.versionInfo(),
-      };
+    compile('GET', '/api/status', async () => fullStatus(d)),
+    // Every Mac that runs CCA on the same Tailscale network, with each one's own status.
+    compile('GET', '/api/cluster', async () => ({ ...d.cluster.view(), selfStatus: await fullStatus(d) })),
+    // Upgrade the other Macs first, then this one (its agent restarts after the answer has gone out).
+    compile('POST', '/api/cluster/upgrade', async () => {
+      const peers = await d.cluster.upgradePeers();
+      return { peers, self: { machine: d.cfg.machineName, result: await upgradeMod.upgrade({ restart: true }) } };
     }),
+    compile('POST', '/api/cluster/:machine/upgrade', async ({ params }) => d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/upgrade')),
+    compile('POST', '/api/cluster/:machine/orchestrator/restart', async ({ params }) => d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/orchestrator/restart')),
+    compile('POST', '/api/cluster/:machine/recheck', async ({ params }) => d.cluster.forward(decodeURIComponent(params.machine!), 'POST', '/peer/recheck')),
     compile('GET', '/api/config', async () => d.cfg),
     compile('GET', '/api/version', async ({ query }) => upgradeMod.versionInfo(query.get('refresh') === '1')),
     compile('POST', '/api/upgrade', async ({ body }) => upgradeMod.upgrade({ restart: bool(body.restart, true) })),
@@ -88,23 +125,8 @@ export function createApi(d: Deps): http.Server {
     }),
     compile('GET', '/api/sessions', async () => d.servers.snapshot()),
     // Used by the menu bar app after a sign-in: check the login again and retry at once.
-    compile('POST', '/api/recheck', async () => {
-      await d.supervisor.recheck();
-      const h = await health(d.cfg, d.supervisor);
-      return { loggedIn: h.login.loggedIn, orchestrator: (await d.servers.running(orchestrator.ORCH_DIR)) ? 'running' : 'not running', warnings: h.warnings };
-    }),
-    compile('POST', '/api/orchestrator/restart', async () => {
-      if (!d.cfg.orchestrator.enabled) throw new ApiError(409, 'The Orchestrator is disabled in the config');
-      log('info', 'orchestrator restart requested');
-      await d.servers.stop(orchestrator.ORCH_DIR);
-      await d.supervisor.recheck();
-      const view = await d.servers.running(orchestrator.ORCH_DIR);
-      if (!view) {
-        const p = d.supervisor.problems().find((x) => x.key === 'orchestrator');
-        throw new ApiError(503, `The Orchestrator did not come back: ${p?.lastError ?? 'see the agent log'}`);
-      }
-      return { restarted: true, name: view.name, link: view.link };
-    }),
+    compile('POST', '/api/recheck', async () => recheck(d)),
+    compile('POST', '/api/orchestrator/restart', async () => restartOrchestrator(d)),
     compile('GET', '/api/orchestrator', async () => (await d.servers.running(orchestrator.ORCH_DIR)) ?? null),
     compile('GET', '/api/projects', async ({ query }) => d.projects.list(query.get('query') ?? undefined)),
     compile('POST', '/api/projects', async ({ body }) => {
@@ -226,7 +248,7 @@ export function createApi(d: Deps): http.Server {
       const result = await route.handler({ params, query: url.searchParams, body });
       send(200, result ?? {});
     } catch (e) {
-      const status = e instanceof ApiError || e instanceof github.GitHubUnavailable ? e.status : 500;
+      const status = e instanceof ApiError || e instanceof github.GitHubUnavailable || e instanceof ClusterError ? e.status : 500;
       const message = e instanceof Error ? e.message : String(e);
       if (status >= 500) log('error', `${method} ${url.pathname} failed`, e);
       send(status, { error: message });

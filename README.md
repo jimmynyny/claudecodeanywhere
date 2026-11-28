@@ -277,6 +277,8 @@ that were running in it are lost, so the Orchestrator confirms first if it is bu
 | `orchestrator.permissionMode` | `null` | Permission mode for the Orchestrator session. |
 | `preventSleep` | `false` | Run `caffeinate -s` while the agent is up. |
 | `menuBar` | `true` | Build and run the menu bar icon. |
+| `cluster.enabled` | `true` | Stay in contact with the other Macs over Tailscale (see "The cluster"). |
+| `cluster.port` | `7778` | Port on the Tailscale address; the same on every Mac. |
 
 Restart after editing: `launchctl kickstart -k gui/$(id -u)/com.claudecodeanywhere.agent`.
 
@@ -360,15 +362,42 @@ Orchestrator's server (Ctrl-C in its tmux window) makes the agent resume it with
 Each Mac runs its own agent and Orchestrator. The Orchestrators see each other in Claude Code's
 cross-session messaging as `CCA Orchestrator (<machine>)`, so you can talk to one and have it
 relay to another: "on the Mini, start a session in jfinances". The receiving Orchestrator does
-the work with its own tools and replies with the result and link. Nothing passes between the
-Macs over your network; the messages ride the same Remote Control channel as everything else.
+the work with its own tools and replies with the result and link. Those messages ride the same
+Remote Control channel as everything else. Status and a few maintenance actions go directly
+between the agents over Tailscale (see "The cluster" below).
 
 A session cannot be moved between Macs as a live process, but the work can: "move X to the
 Mini" makes the session commit, push, and write a `HANDOFF.md` with state and next steps, stops
 it, and has the other Mac clone the repository if needed and start a session that reads the
 note. Uncommitted work would be lost, so the Orchestrator asks before stopping anything busy.
 
+### The cluster
+
+The agents of your Macs find each other over Tailscale and stay in contact, so each Mac knows
+the state of all of them. Nothing has to be configured: every 30 seconds an agent asks Tailscale
+which Macs of the same owner are connected and asks each one for its status.
+
+- Each agent listens on port `7778` of its **Tailscale address only**, never on localhost, the
+  LAN or the internet. It answers only requests that come from a Tailscale address of a device
+  that belongs to the same Tailscale user. Tailscale authenticates those addresses, so there is
+  no key to distribute. Anything on one of your own tailnet devices can therefore ask a Mac for
+  its status and for the four actions below, and nothing else.
+- A peer can ask a Mac to: report its status, check its Claude login again, restart its
+  Orchestrator, and upgrade CCA from GitHub.
+- The menu bar icon lists the other Macs under "Other Macs", each with a submenu of details and
+  actions, and turns red when any connected Mac has a problem. A Mac that is asleep or switched
+  off is listed as offline and does not change the icon.
+- The Orchestrator has the same view through `cluster_status` and acts through `cluster_action`.
+- A Mac appears in the list once its agent has answered at least once.
+
+Not possible from another Mac yet: signing a Mac in to Claude. That still has to be done at the
+Mac itself. Set `cluster.enabled` to `false` in the config to switch all of this off on a Mac.
+
 ## Upgrading
+
+To upgrade every Mac at once, say "upgrade all my Macs" to any Orchestrator, or choose **Update
+CCA on All Macs** in the menu bar icon. Each reachable Mac pulls the latest code and restarts
+its own agent.
 
 Every Mac upgrades itself from GitHub; nothing is pushed from one Mac to another.
 
@@ -412,6 +441,7 @@ packages/agent/src/
   claudeCode.ts    everything that depends on Claude Code internals (registry, ps, links, trust)
   tmux.ts          tmux helpers
   health.ts        health checks and warnings
+  cluster.ts       peers over Tailscale: discovery, the peer listener, forwarding actions
   jobs.ts          step-by-step job progress
   config.ts        config file and paths
   state.ts         agent-started server records

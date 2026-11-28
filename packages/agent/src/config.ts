@@ -37,6 +37,12 @@ export interface Config {
   preventSleep: boolean;
   /** Build and run the menu bar status icon (scripts/install-menubar.sh). */
   menuBar: boolean;
+  /** Talk to the other Macs that run CCA over Tailscale (status of all, actions on any). */
+  cluster: {
+    enabled: boolean;
+    /** Port on this Mac's Tailscale address; every Mac in the cluster must use the same one. */
+    port: number;
+  };
 }
 
 function accountFullName(): string {
@@ -64,6 +70,7 @@ export function defaultConfig(): Config {
     orchestrator: { enabled: true, permissionMode: null },
     preventSleep: false,
     menuBar: true,
+    cluster: { enabled: true, port: 7778 },
   };
 }
 
@@ -80,6 +87,7 @@ export function loadConfig(): Config {
     ...d,
     ...raw,
     orchestrator: { ...d.orchestrator, ...(raw.orchestrator ?? {}) },
+    cluster: { ...d.cluster, ...(raw.cluster ?? {}) },
     pinned: Array.isArray(raw.pinned) ? raw.pinned : d.pinned,
     allowRules: Array.isArray(raw.allowRules) ? raw.allowRules : d.allowRules,
   };

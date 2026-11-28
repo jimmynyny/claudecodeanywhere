@@ -5,7 +5,9 @@ import { ServerManager } from './servers.ts';
 import { Projects } from './projects.ts';
 import { Jobs } from './jobs.ts';
 import { Supervisor } from './supervisor.ts';
-import { createApi } from './api.ts';
+import { createApi, fullStatus, recheck, restartOrchestrator } from './api.ts';
+import { Cluster } from './cluster.ts';
+import { upgrade } from './upgrade.ts';
 import * as orchestrator from './orchestrator.ts';
 import * as tmux from './tmux.ts';
 import { log } from './log.ts';
@@ -24,7 +26,14 @@ const servers = new ServerManager(cfg);
 const projects = new Projects(cfg, servers);
 const jobs = new Jobs();
 const supervisor = new Supervisor(cfg, servers, projects);
-const api = createApi({ cfg, servers, projects, jobs, supervisor });
+const core = { cfg, servers, projects, jobs, supervisor };
+const cluster = new Cluster(cfg, {
+  status: () => fullStatus(core),
+  recheck: () => recheck(core),
+  restartOrchestrator: () => restartOrchestrator(core),
+  upgrade: () => upgrade({ restart: true }),
+});
+const api = createApi({ ...core, cluster });
 
 api.on('error', (e: NodeJS.ErrnoException) => {
   if (e.code === 'EADDRINUSE') log('error', `port ${cfg.port} is already in use; is another agent running?`);
@@ -35,6 +44,7 @@ api.on('error', (e: NodeJS.ErrnoException) => {
 api.listen(cfg.port, '127.0.0.1', () => {
   log('info', `listening on http://127.0.0.1:${cfg.port}`);
   supervisor.start();
+  cluster.start();
 });
 
 // The menu bar icon is built from source on this Mac. Doing it here means that an upgrade
@@ -56,6 +66,7 @@ if (cfg.preventSleep) {
 function shutdown(signal: string): void {
   log('info', `received ${signal}; agent exiting (tmux servers keep running)`);
   supervisor.stop();
+  cluster.stop();
   caffeinate?.kill();
   api.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();

@@ -102,6 +102,40 @@ struct State {
     }
 }
 
+/// Another Mac in the cluster, as this Mac's agent last saw it.
+struct Peer {
+    var machine: String
+    var online: Bool
+    var reachable: Bool
+    var error: String?
+    var lastSeen: Date?
+    var state: State?
+
+    init(_ j: [String: Any]) {
+        machine = j["machine"] as? String ?? "?"
+        online = j["online"] as? Bool ?? false
+        reachable = j["reachable"] as? Bool ?? false
+        error = j["error"] as? String
+        if let ms = j["lastSeen"] as? Double { lastSeen = Date(timeIntervalSince1970: ms / 1000) }
+        if let st = j["status"] as? [String: Any] { state = State.from(st) }
+    }
+
+    /// A Mac that is asleep or off is shown but does not change the icon; one that is connected
+    /// and whose agent does not answer is a problem.
+    var level: Level? {
+        if let state, reachable { return state.level }
+        return online ? .problem : nil
+    }
+
+    var summary: String {
+        if let state, reachable { return state.level == .ok ? "running" : state.headline.replacingOccurrences(of: " on this Mac", with: "") }
+        if online { return "the CCA agent is not answering" }
+        guard let lastSeen else { return "offline" }
+        let f = RelativeDateTimeFormatter(); f.unitsStyle = .full
+        return "offline, last seen \(f.localizedString(for: lastSeen, relativeTo: Date()))"
+    }
+}
+
 func parseISO(_ s: String) -> Date? {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -162,6 +196,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let menu = NSMenu()
     var state = State()
+    var peers: [Peer] = []
+    var clusterProblem: String?
+    var peerLevels: [String: Level] = [:]
     var misses = 0
     var busy: String?
     var timer: Timer?
@@ -181,16 +218,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) { refresh() }
 
     func refresh() {
-        agentRequest("GET", "/api/status?quiet=1", timeout: 15) { [weak self] json, code in
+        agentRequest("GET", "/api/cluster?quiet=1", timeout: 20) { [weak self] json, code in
             guard let self else { return }
-            if let json, code == 200 {
+            if let json, code == 200, let own = json["selfStatus"] as? [String: Any] {
                 self.misses = 0
-                self.state = State.from(json)
+                self.state = State.from(own)
+                self.peers = (json["peers"] as? [[String: Any]] ?? []).map(Peer.init)
+                self.clusterProblem = json["problem"] as? String
             } else {
                 // One missed poll is normal while the agent restarts; report it on the second.
                 self.misses += 1
                 if self.misses < 2 && self.state.agentUp { return }
                 self.state = State.agentDown()
+                self.peers = []
+                self.clusterProblem = nil
             }
             self.announceIfWorse()
             self.render()
@@ -202,20 +243,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !firstResult && level == .problem && lastNotified != .problem {
             notify("Claude Code Anywhere", state.headline + ". Click the CCA icon in the menu bar to fix it.")
         }
+        for peer in peers {
+            let now = peer.level ?? .ok
+            if !firstResult && now == .problem && peerLevels[peer.machine] != .problem {
+                notify("Claude Code Anywhere: \(peer.machine)", peer.summary.prefix(1).uppercased() + peer.summary.dropFirst() + ".")
+            }
+            peerLevels[peer.machine] = now
+        }
         firstResult = false
         lastNotified = level
     }
 
+    /// The icon shows the worst state of any Mac in the cluster.
+    var overallLevel: Level {
+        let all = [state.level] + peers.compactMap { $0.level }
+        return all.max { $0.rawValue < $1.rawValue } ?? state.level
+    }
+
+    var overallHeadline: String {
+        if state.level != .ok || overallLevel == .ok { return state.headline }
+        let bad = peers.filter { ($0.level ?? .ok) != .ok }
+        return bad.map { "\($0.machine): \($0.summary)" }.joined(separator: "; ")
+    }
+
     func render() {
         let (symbol, color): (String, NSColor?) = {
-            switch state.level {
+            switch overallLevel {
             case .ok: return ("dot.radiowaves.left.and.right", nil)
             case .warning: return ("dot.radiowaves.left.and.right", .systemYellow)
             case .problem: return ("exclamationmark.triangle.fill", .systemRed)
             }
         }()
         if let button = item.button {
-            var image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Claude Code Anywhere: \(state.headline)")
+            var image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Claude Code Anywhere: \(overallHeadline)")
             if let color, let tinted = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color])) {
                 image = tinted
                 image?.isTemplate = false
@@ -223,8 +283,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 image?.isTemplate = true
             }
             button.image = image
-            if image == nil { button.title = state.level == .ok ? "CCA" : "CCA!" }
-            button.toolTip = "Claude Code Anywhere: \(state.headline)"
+            if image == nil { button.title = overallLevel == .ok ? "CCA" : "CCA!" }
+            button.toolTip = "Claude Code Anywhere: \(overallHeadline)"
         }
 
         menu.removeAllItems()
@@ -246,27 +306,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addAction(state.orchestratorUp ? "Restart the Orchestrator" : "Start the Orchestrator", #selector(restartOrchestrator), enabled: state.loggedIn && busy == nil)
             addAction("Restart the Agent", #selector(restartAgent), enabled: busy == nil)
         }
+        if state.agentUp {
+            menu.addItem(.separator())
+            addInfo("Other Macs", bold: true)
+            if let clusterProblem { addInfo("⚠︎ " + clusterProblem) }
+            else if peers.isEmpty { addInfo("None found yet on your Tailscale network") }
+            for peer in peers { menu.addItem(peerItem(peer)) }
+            if !peers.isEmpty { addAction("Update CCA on All Macs", #selector(upgradeAll), enabled: busy == nil) }
+        }
         menu.addItem(.separator())
         addAction("Open the Logs Folder", #selector(openLogs))
         if !state.versionLine.isEmpty { addInfo(state.versionLine) }
         addAction("Quit the Menu Bar Icon", #selector(quit))
     }
 
-    func addInfo(_ text: String, bold: Bool = false) {
+    /// One line per other Mac, with a submenu that holds its details and the actions on it.
+    func peerItem(_ peer: Peer) -> NSMenuItem {
+        let color: NSColor = {
+            switch peer.level {
+            case .some(.ok): return .systemGreen
+            case .some(.warning): return .systemYellow
+            case .some(.problem): return .systemRed
+            case .none: return .systemGray
+            }
+        }()
+        let it = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let title = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: color])
+        title.append(NSAttributedString(string: "\(peer.machine): \(peer.summary)"))
+        it.attributedTitle = title
+
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        if let st = peer.state, peer.reachable {
+            addInfo(st.headline, to: sub)
+            addInfo(st.orchestratorLine, to: sub)
+            addInfo(st.loginLine, to: sub)
+            for w in st.warnings where !w.contains("Claude Code is not logged in") { addInfo("⚠︎ " + w, to: sub) }
+            if !st.versionLine.isEmpty { addInfo(st.versionLine, to: sub) }
+            sub.addItem(.separator())
+            if let link = st.orchestratorLink { addAction("Open Its Orchestrator", #selector(openLink(_:)), to: sub, object: link) }
+            addAction(st.orchestratorUp ? "Restart Its Orchestrator" : "Start Its Orchestrator", #selector(restartPeerOrchestrator(_:)), enabled: st.loggedIn && busy == nil, to: sub, object: peer.machine)
+            if !st.loggedIn { addInfo("Sign in to Claude at that Mac: click its CCA icon", to: sub) }
+            if st.needsRemoteControl { addInfo("Enable Remote Control at that Mac: click its CCA icon", to: sub) }
+        } else if peer.online {
+            addInfo("Connected to Tailscale, but its CCA agent is not answering", to: sub)
+            if let e = peer.error { addInfo(e, to: sub) }
+            addInfo("At that Mac: click its CCA icon and choose Start the Agent", to: sub)
+        } else {
+            addInfo("Not connected to Tailscale: asleep, switched off, or waiting at the login screen", to: sub)
+        }
+        it.submenu = sub
+        return it
+    }
+
+    func addInfo(_ text: String, bold: Bool = false, to target: NSMenu? = nil) {
         let limit = 86
         let shown = text.count > limit ? String(text.prefix(limit - 1)) + "…" : text
         let it = NSMenuItem(title: shown, action: nil, keyEquivalent: "")
         it.isEnabled = false
         if text.count > limit { it.toolTip = text }
         if bold { it.attributedTitle = NSAttributedString(string: shown, attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]) }
-        menu.addItem(it)
+        (target ?? menu).addItem(it)
     }
 
-    func addAction(_ title: String, _ action: Selector, enabled: Bool = true) {
+    func addAction(_ title: String, _ action: Selector, enabled: Bool = true, to target: NSMenu? = nil, object: Any? = nil) {
         let it = NSMenuItem(title: title, action: action, keyEquivalent: "")
         it.target = self
         it.isEnabled = enabled
-        menu.addItem(it)
+        it.representedObject = object
+        (target ?? menu).addItem(it)
+    }
+
+    @objc func upgradeAll() {
+        setBusy("Updating CCA on all Macs…")
+        agentRequest("POST", "/api/cluster/upgrade", timeout: 600) { [weak self] json, code in
+            guard let self else { return }
+            self.busy = nil
+            if code == 200 {
+                let failed = (json?["peers"] as? [[String: Any]] ?? []).filter { !($0["ok"] as? Bool ?? false) }.compactMap { $0["machine"] as? String }
+                notify("Claude Code Anywhere", failed.isEmpty ? "Every Mac was updated. Each agent restarts on its own." : "Updated, except: \(failed.joined(separator: ", ")). Open the menu for details.")
+            } else {
+                notify("The update did not run", json?["error"] as? String ?? "This Mac's agent did not answer.")
+            }
+            self.refresh()
+            self.render()
+        }
+    }
+
+    @objc func openLink(_ sender: NSMenuItem) {
+        if let link = sender.representedObject as? String, let url = URL(string: link) { NSWorkspace.shared.open(url) }
+    }
+
+    @objc func restartPeerOrchestrator(_ sender: NSMenuItem) {
+        guard let machine = sender.representedObject as? String,
+              let path = machine.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
+        setBusy("Restarting the Orchestrator on \(machine)…")
+        agentRequest("POST", "/api/cluster/\(path)/orchestrator/restart", timeout: 170) { [weak self] json, code in
+            guard let self else { return }
+            self.busy = nil
+            if code == 200 {
+                notify("Claude Code Anywhere", "The Orchestrator on \(machine) was restarted. Its conversation is kept.")
+            } else {
+                notify("The Orchestrator on \(machine) did not restart", json?["error"] as? String ?? "This Mac's agent did not answer.")
+            }
+            self.refresh()
+            self.render()
+        }
     }
 
     func setBusy(_ text: String?) { busy = text; render() }
@@ -358,15 +503,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 if CommandLine.arguments.contains("--print-state") {
     // Used by the build script and by tests: no window server needed.
     let sem = DispatchSemaphore(value: 0)
-    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(agentPort())/api/status?quiet=1")!)
-    req.timeoutInterval = 15
+    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(agentPort())/api/cluster?quiet=1")!)
+    req.timeoutInterval = 20
     URLSession.shared.dataTask(with: req) { data, _, _ in
         let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let s = json.map(State.from) ?? State.agentDown()
+        let s = (json?["selfStatus"] as? [String: Any]).map(State.from) ?? State.agentDown()
         print("level=\(s.level) headline=\(s.headline)")
         print(s.orchestratorLine)
         if s.agentUp { print(s.loginLine) }
         s.warnings.forEach { print("warning: \($0)") }
+        if let problem = json?["problem"] as? String { print("cluster: \(problem)") }
+        for p in (json?["peers"] as? [[String: Any]] ?? []).map(Peer.init) {
+            print("peer \(p.machine): level=\(p.level.map { "\($0)" } ?? "none") \(p.summary)")
+        }
         sem.signal()
     }.resume()
     sem.wait()

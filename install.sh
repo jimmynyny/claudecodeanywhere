@@ -221,7 +221,7 @@ else
     fs.writeFileSync(cfg, JSON.stringify({
       rootDir: root, userName: user, machineName: name, port: Number(port), githubOwner: null,
       defaultSpawn: "same-dir", defaultPermissionMode: null, handoffPermissionMode: "auto",
-      pinned: [], orchestrator: { enabled: true, permissionMode: null }, preventSleep: false, menuBar: true
+      pinned: [], orchestrator: { enabled: true, permissionMode: null }, preventSleep: false, menuBar: true, cluster: { enabled: true, port: 7778 }
     }, null, 2) + "\n");' "$CONFIG" "$ROOT" "$NAME" "$PORT" "$USER_NAME"
   ok "config written: root $ROOT, machine $NAME"
 fi
