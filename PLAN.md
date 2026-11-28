@@ -1,5 +1,7 @@
 # Claude Code Anywhere — Plan
 
+Status now lives in the project's private issue tracker, not in this file.
+
 A macOS menu bar app that keeps an always-on Claude Code Remote Control session called
 **The Orchestrator** running on each home Mac. From the Claude iPhone app you open the
 Orchestrator and say "new private project tcg-scanner" or "start a session in
