@@ -130,15 +130,22 @@ export async function ensureServer(): Promise<'running' | 'started'> {
 }
 
 /** Does a pane spawned by CCA's tmux server have the login keychain? (It inherits the server's session.) */
-export async function probeKeychain(): Promise<{ ok: boolean; output: string }> {
-  const name = 'cca-keychain-probe';
-  const out = `/tmp/cca-keychain-probe-${process.pid}.txt`;
-  await killSession(name);
+let probeCount = 0;
+
+/**
+ * Ask a pane of CCA's tmux server whether it can use the login keychain.
+ * `ok` is null when the probe gave no answer (tmux busy, slow start): that is "unknown", not a failure.
+ */
+export async function probeKeychain(): Promise<{ ok: boolean | null; output: string }> {
+  // Each probe has its own session and file, so two probes at once cannot cancel each other.
+  const id = `${process.pid}-${++probeCount}`;
+  const name = `cca-keychain-probe-${id}`;
+  const out = `/tmp/cca-keychain-probe-${id}.txt`;
   const cmd = `security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" >${out} 2>&1; echo EXIT:$? >>${out}`;
   const r = await run('tmux', withSocket(CCA_SOCKET, ['new-session', '-d', '-s', name, cmd]));
-  if (r.code !== 0) return { ok: false, output: r.stderr.trim() };
+  if (r.code !== 0) return { ok: null, output: `could not start the probe: ${r.stderr.trim()}` };
   const fs = await import('node:fs');
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 40; i++) {
     await new Promise((res) => setTimeout(res, 250));
     try {
       const text = fs.readFileSync(out, 'utf8');
@@ -150,7 +157,13 @@ export async function probeKeychain(): Promise<{ ok: boolean; output: string }> 
       // not written yet
     }
   }
-  return { ok: false, output: 'probe timed out' };
+  await killSession(name);
+  try {
+    fs.unlinkSync(out);
+  } catch {
+    // never written
+  }
+  return { ok: null, output: 'probe timed out' };
 }
 
 export async function sessionCount(socket = CCA_SOCKET): Promise<number> {

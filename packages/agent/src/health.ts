@@ -7,22 +7,37 @@ import { lastListPanes } from './tmux.ts';
 import * as tmux from './tmux.ts';
 import * as github from './github.ts';
 
-/** The keychain probe spawns a tmux pane, so cache it. */
-let keychainProbe: { at: number; ok: boolean; output: string } | null = null;
+/** The keychain probe spawns a tmux pane, so cache it. `ok` null means that no probe has answered yet. */
+let keychainProbe: { at: number; ok: boolean | null; output: string } | null = null;
+let probing: Promise<void> | null = null;
 const PROBE_TTL_MS = 5 * 60_000;
+/** A probe that gave no answer is tried again soon, and it never replaces an earlier real answer. */
+const UNKNOWN_TTL_MS = 30_000;
 
-export async function tmuxKeychain(force = false): Promise<{ ok: boolean; output: string; checkedAt: number }> {
-  if (!force && keychainProbe && Date.now() - keychainProbe.at < PROBE_TTL_MS) return { ...keychainProbe, checkedAt: keychainProbe.at };
-  const r = await tmux.probeKeychain();
-  keychainProbe = { at: Date.now(), ...r };
-  if (!r.ok && (await tmux.sessionCount()) === 0) {
-    // Nothing is on the CCA server, so replace it with one started by this process (GUI session).
-    await tmux.killServer();
-    await tmux.ensureServer();
-    const again = await tmux.probeKeychain();
-    keychainProbe = { at: Date.now(), ...again };
-  }
-  return { ...keychainProbe, checkedAt: keychainProbe.at };
+export async function tmuxKeychain(force = false): Promise<{ ok: boolean | null; output: string; checkedAt: number }> {
+  const ttl = keychainProbe?.ok === null ? UNKNOWN_TTL_MS : PROBE_TTL_MS;
+  if (!force && keychainProbe && Date.now() - keychainProbe.at < ttl) return { ...keychainProbe, checkedAt: keychainProbe.at };
+  // Several status requests arrive together (menu bar, peers, alerts); they share one probe.
+  probing ??= (async () => {
+    try {
+      let r = await tmux.probeKeychain();
+      if (r.ok === false && (await tmux.sessionCount()) === 0) {
+        // Nothing is on the CCA server, so replace it with one started by this process (GUI session).
+        await tmux.killServer();
+        await tmux.ensureServer();
+        r = await tmux.probeKeychain();
+      }
+      if (r.ok === null && keychainProbe && keychainProbe.ok !== null) {
+        keychainProbe = { ...keychainProbe, at: Date.now() - PROBE_TTL_MS + UNKNOWN_TTL_MS }; // keep the real answer, retry soon
+      } else {
+        keychainProbe = { at: Date.now(), ...r };
+      }
+    } finally {
+      probing = null;
+    }
+  })();
+  await probing;
+  return { ...keychainProbe!, checkedAt: keychainProbe!.at };
 }
 
 export interface Health {
@@ -40,8 +55,8 @@ export interface Health {
   sleepMinutesOnAC: number | null;
   /** Whether the agent's own process can use the login keychain. */
   keychainOk: boolean;
-  /** Whether a pane spawned by CCA's tmux server can use it: this is what sessions actually get. */
-  tmuxKeychainOk: boolean;
+  /** Whether a pane spawned by CCA's tmux server can use it: this is what sessions actually get. null: not known yet. */
+  tmuxKeychainOk: boolean | null;
   tmuxKeychainDetail: string;
   codesigningIdentities: number | null;
   warnings: string[];
@@ -90,7 +105,7 @@ export async function health(cfg: Config, supervisor: Supervisor): Promise<Healt
   if (!rootExists) warnings.push(`Root folder ${cfg.rootDir} does not exist.`);
   if (sleepMinutesOnAC !== null && sleepMinutesOnAC > 0) warnings.push(`This Mac is set to sleep after ${sleepMinutesOnAC} minutes on AC power; sessions will go offline when it does.`);
   if (!keychainOk) warnings.push('The login keychain is not reachable from the agent, so Xcode signing would fail in sessions. The agent must run from the GUI login session (install.sh does this); reinstall it with scripts/install-agent.sh.');
-  else if (!tk.ok) warnings.push(`Sessions on the CCA tmux server cannot use the login keychain (${tk.output || 'no detail'}). The server was probably started by hand from SSH. Stop its sessions, run \`tmux -L cca kill-server\`, and the agent will recreate it in the GUI session.`);
+  else if (tk.ok === false) warnings.push(`Sessions on the CCA tmux server cannot use the login keychain (${tk.output || 'no detail'}), so Xcode signing would fail in them. The server was probably started by hand from SSH. Everything else works. The fix restarts that server and therefore stops every CCA session on this Mac, so do it only when signing is needed and the sessions are idle: run \`tmux -L cca kill-server\`, and the agent recreates the server in the desktop session.`);
   for (const p of supervisor.problems()) warnings.push(`${p.key} failed to start ${p.failures}x: ${p.lastError}`);
 
   return {
