@@ -202,7 +202,9 @@ export class Cluster {
     if (!force && this.tailnet && Date.now() - this.tailnetAt < TAILSCALE_TTL_MS) return this.tailnet;
     let out: string | null = null;
     for (const bin of TAILSCALE_BINS) {
-      const r = await run(bin, ['status', '--json'], { timeoutMs: 10_000 });
+      // The app's own binary starts the GUI unless it is told to act as the command line tool.
+      // Macs without the `tailscale` command on the PATH (the default install) only have that binary.
+      const r = await run(bin, ['status', '--json'], { timeoutMs: 10_000, env: { TAILSCALE_BE_CLI: '1' } });
       if (r.code === 0 && r.stdout.trim().startsWith('{')) {
         out = r.stdout;
         break;
@@ -214,7 +216,7 @@ export class Cluster {
       this.tailnet = null;
       return null;
     };
-    if (!out) return fail('Tailscale is not installed or not running on this Mac, so it cannot see the other Macs.');
+    if (!out) return fail('This Mac could not read its Tailscale status (is Tailscale installed and connected?), so it cannot see the other Macs.');
     type Raw = { HostName?: string; DNSName?: string; TailscaleIPs?: string[]; UserID?: number; OS?: string; Online?: boolean };
     const j = JSON.parse(out) as { BackendState?: string; Self?: Raw; Peer?: Record<string, Raw> };
     const node = (r: Raw): TsNode | null => {
