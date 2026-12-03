@@ -281,6 +281,13 @@ export function createApi(d: Deps): http.Server {
     const started = Date.now();
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
+    // The watchdog's question: is this process alive and able to answer? It runs no command and
+    // reads no file, so it answers even when the status checks hang.
+    if (method === 'GET' && url.pathname === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, uptimeSec: Math.round(process.uptime()) }));
+      return;
+    }
     const send = (status: number, payload: unknown) => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));

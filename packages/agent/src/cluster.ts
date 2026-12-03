@@ -295,7 +295,11 @@ export class Cluster {
     try {
       let tn = await this.readTailnet();
       if (tn && !tn.ownerIps.has(from)) tn = await this.readTailnet(true); // a device that joined a moment ago
-      if (!tn || !tn.ownerIps.has(from)) {
+      if (!tn) {
+        // Not the caller's fault: this Mac cannot ask Tailscale who the caller is.
+        return send(503, { error: `${this.cfg.machineName} cannot read its own Tailscale status, so it cannot check who is asking` });
+      }
+      if (!tn.ownerIps.has(from)) {
         log('warn', `cluster: refused ${req.method} ${req.url} from ${from || 'unknown'} (not one of this owner's Tailscale devices)`);
         return send(403, { error: 'not a device of this Tailscale owner' });
       }

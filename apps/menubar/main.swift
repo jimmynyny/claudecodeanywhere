@@ -93,10 +93,10 @@ struct State {
     var sessions: [SessionRow] = []
     var waitingCount: Int { sessions.filter { $0.waiting }.count }
 
-    static func agentDown() -> State {
+    static func agentDown(alive: Bool = false) -> State {
         var s = State()
-        s.headline = "The CCA agent is not running"
-        s.orchestratorLine = "Orchestrator: unknown (agent is down)"
+        s.headline = alive ? "The CCA agent is running, but its checks are not answering" : "The CCA agent is not answering"
+        s.orchestratorLine = "Orchestrator: unknown (the agent gives no status)"
         return s
     }
 
@@ -194,6 +194,27 @@ struct Peer {
     }
 }
 
+/// Where CCA is installed, read from the agent's launchd job.
+func installFolder() -> String? {
+    guard let plist = NSDictionary(contentsOf: agentPlist), let args = plist["ProgramArguments"] as? [String], args.count > 1 else { return nil }
+    return args[1].components(separatedBy: "/packages/agent/").first
+}
+
+/// macOS guards Documents, Desktop and Downloads with a permission prompt, and iCloud can
+/// remove the local copies of files there. Either can block an agent that nobody is watching.
+func riskyInstallNote() -> String? {
+    guard let folder = installFolder() else { return nil }
+    for name in ["Documents", "Desktop", "Downloads"] where folder.hasPrefix(home.appendingPathComponent(name).path + "/") {
+        return "CCA is installed under \(name). macOS can block or offload files there; moving it elsewhere may fix this."
+    }
+    return nil
+}
+
+func logLine(_ text: String) {
+    print("\(ISO8601DateFormatter().string(from: Date())) \(text)")
+    fflush(stdout)
+}
+
 func parseISO(_ s: String) -> Date? {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -267,6 +288,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var agentSettling = false
     var settling: Bool { Date() < settlingUntil || agentSettling }
     var fastTimer: Timer?
+    /// Watchdog: the agent is restarted when it has given no sign of life for a few minutes.
+    var pingOK = true
+    var silentSince: Date?
+    var lastAutoRestart: Date?
+    var autoRestarts = 0
+    let silenceBeforeRestart: TimeInterval = 180
+    let restartSpacing: TimeInterval = 15 * 60
+    let maxAutoRestarts = 3
+    var gaveUp: Bool { autoRestarts >= maxAutoRestarts && silentSince != nil }
     var misses = 0
     var busy: String?
     var timer: Timer?
@@ -285,6 +315,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.render()
             self?.refresh()
         }
+        Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.watchdog() }
+        watchdog()
         fastTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             guard let self, self.settling else { return }
             self.refresh()
@@ -309,12 +341,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.misses += 1
                 self.agentSettling = false
                 if self.misses < 2 && self.state.agentUp { return }
-                self.state = State.agentDown()
+                self.state = State.agentDown(alive: self.pingOK)
                 self.peers = []
                 self.clusterProblem = nil
             }
             self.announceIfWorse()
             self.render()
+        }
+    }
+
+    /// Asks the agent the cheapest possible question. An agent that stays silent for three
+    /// minutes is restarted, at most three times and fifteen minutes apart; after that the menu
+    /// says that it does not start, and a person has to look.
+    func watchdog() {
+        agentRequest("GET", "/api/ping", timeout: 6) { [weak self] json, code in
+            guard let self else { return }
+            // Agents older than the watchdog have no /api/ping but still answer, with "no route".
+            let alive = code == 200 || code == 404
+            self.pingOK = alive
+            if alive {
+                if self.silentSince != nil { logLine("watchdog: the agent answers again") }
+                self.silentSince = nil
+                if let last = self.lastAutoRestart, Date().timeIntervalSince(last) > self.restartSpacing * 2 { self.autoRestarts = 0 }
+                return
+            }
+            if self.silentSince == nil { self.silentSince = Date(); logLine("watchdog: the agent did not answer") }
+            guard let since = self.silentSince, !self.settling, self.busy == nil else { return }
+            let quiet = Date().timeIntervalSince(since)
+            let spaced = self.lastAutoRestart.map { Date().timeIntervalSince($0) > self.restartSpacing } ?? true
+            guard quiet >= self.silenceBeforeRestart, spaced, self.autoRestarts < self.maxAutoRestarts else { return }
+            self.autoRestarts += 1
+            self.lastAutoRestart = Date()
+            logLine("watchdog: no answer for \(Int(quiet)) s; restarting the agent (attempt \(self.autoRestarts) of \(self.maxAutoRestarts))")
+            DispatchQueue.global().async {
+                let domain = "gui/\(getuid())"
+                var status = run("/bin/launchctl", ["kickstart", "-k", "\(domain)/\(agentLabel)"])
+                if status != 0 {
+                    run("/bin/launchctl", ["bootstrap", domain, agentPlist.path])
+                    status = run("/bin/launchctl", ["kickstart", "-k", "\(domain)/\(agentLabel)"])
+                }
+                logLine("watchdog: launchctl exit \(status)")
+                DispatchQueue.main.async {
+                    notify("Claude Code Anywhere", "The CCA agent on this Mac had stopped answering, so it was restarted.")
+                    if self.autoRestarts >= self.maxAutoRestarts {
+                        notify("The CCA agent does not start", "It was restarted \(self.maxAutoRestarts) times without success. Open the CCA menu for details.")
+                    }
+                    self.render()
+                }
+            }
         }
     }
 
@@ -389,7 +463,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         if !state.agentUp {
-            addAction("Start the Agent", #selector(restartAgent))
+            if gaveUp {
+                addInfo("⚠︎ Restarted \(maxAutoRestarts) times without success; it does not start")
+            } else if let since = silentSince, autoRestarts > 0 || Date().timeIntervalSince(since) > 40 {
+                addInfo(autoRestarts > 0 ? "Restarted automatically \(autoRestarts)×; waiting for it to answer" : "It will be restarted automatically if it stays silent")
+            }
+            if !pingOK || gaveUp, let note = riskyInstallNote() { addInfo("⚠︎ " + note) }
+            addAction(pingOK ? "Restart the Agent" : "Start the Agent", #selector(restartAgent))
         } else {
             if state.orchestratorLink != nil { addAction("Open the Orchestrator", #selector(openOrchestrator)) }
             addAction(state.loggedIn ? "Sign In to Claude Again…" : "Sign In to Claude…", #selector(signIn))

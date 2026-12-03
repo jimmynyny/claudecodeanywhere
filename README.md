@@ -164,6 +164,11 @@ Its actions:
 - **Enable Remote Control…** appears only when that acceptance is missing, and walks through it.
 - **Restart the Orchestrator** restarts its session; the conversation is kept.
 - **Restart the Agent**, or **Start the Agent** when it is down.
+
+The icon is also the agent's watchdog. It runs as a separate job, so it keeps working when the
+agent does not. An agent that gives no answer for three minutes is restarted automatically, at
+most three times and fifteen minutes apart, and each restart is written to
+`~/Library/Logs/ClaudeCodeAnywhere/menubar.log`. If the restarts do not help, the menu says so.
 - **Open the Orchestrator** and **Open the Logs Folder**.
 
 The agent compiles the icon from `apps/menubar/main.swift` with `swiftc` (part of the Xcode
@@ -480,6 +485,7 @@ Every Mac upgrades itself from GitHub; nothing is pushed from one Mac to another
 | Links missing for hand-started servers | They were started outside tmux, so there is no screen to read. The sessions still list with their own links. |
 | A second session in a folder whose name has a dot fails with "duplicate session" | Fixed in Oct 2026: tmux session names now replace dots and colons with underscores, and the agent addresses sessions by id. Upgrade CCA. |
 | `xcodebuild` or `codesign` fails with "User interaction is not allowed" | The session is not in the GUI login session. If it is a CCA session, check `keychainOk` in `list_status` and reinstall the agent; if you started it by hand over SSH, let CCA start it instead. See the keychain section. |
+| The agent does not start, or stops answering, and CCA is under Documents, Desktop or Downloads | macOS guards those folders with a permission dialog and iCloud can offload their files, so the agent blocks on its own files. Clone CCA into a folder such as `~/claudecodeanywhere` and run `scripts/install-agent.sh` from there. |
 | Everything offline after a reboot | FileVault is waiting for a password at the login screen. |
 
 ## Repository layout

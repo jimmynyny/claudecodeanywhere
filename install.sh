@@ -68,6 +68,15 @@ claude_tty() { if [ -n "$TTY_DEV" ]; then claude "$@" <"$TTY_DEV"; else claude "
 [ "$(uname -s)" = "Darwin" ] || { fail "CCA runs on macOS only."; exit 1; }
 if [ $CHECK -eq 1 ]; then step "Claude Code Anywhere: checking this Mac (nothing will be changed)"; else step "Claude Code Anywhere: installing on $(hostname -s)"; fi
 
+# macOS guards Documents, Desktop and Downloads with a permission dialog, and iCloud can remove
+# the local copies of files there. An agent that starts at login with nobody watching can then
+# block on its own files. Seen on a Mac without a screen on 2026-12-01.
+case "$REPO/" in
+  "$HOME/Documents/"*|"$HOME/Desktop/"*|"$HOME/Downloads/"*)
+    warn "CCA is in $REPO. macOS can block or offload files under Documents, Desktop and Downloads,"
+    echo "    and the agent then cannot start. A folder such as ~/claudecodeanywhere is safer: clone it there and run ./install.sh again." ;;
+esac
+
 # ---------------------------------------------------------------- Homebrew
 step "1. Command Line Tools and Homebrew"
 BREW_BIN=""
