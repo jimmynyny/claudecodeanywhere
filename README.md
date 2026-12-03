@@ -165,6 +165,13 @@ Its actions:
 - **Restart the Orchestrator** restarts its session; the conversation is kept.
 - **Restart the Agent**, or **Start the Agent** when it is down.
 
+- **Full Disk Access for CCA…** opens the right page of System Settings and puts the path of the
+  program that runs the agent (`node`) on the clipboard. macOS asks before a program may read
+  Documents, Desktop or Downloads, and on a Mac with nobody at the screen that question is never
+  answered and blocks everything that touches those folders. Full Disk Access ends the
+  questions. Only a person can grant it, and it has to be granted again after Homebrew updates
+  `node`.
+
 The icon is also the agent's watchdog. It runs as a separate job, so it keeps working when the
 agent does not. An agent that gives no answer for three minutes is restarted automatically, at
 most three times and fifteen minutes apart, and each restart is written to

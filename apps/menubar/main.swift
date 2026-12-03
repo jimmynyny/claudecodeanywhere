@@ -489,6 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !peers.isEmpty { addAction("Update CCA on All Macs", #selector(upgradeAll), enabled: busy == nil) }
         }
         menu.addItem(.separator())
+        addAction("Full Disk Access for CCA…", #selector(fullDiskAccess))
         addAction("Open the Logs Folder", #selector(openLogs))
         if !state.versionLine.isEmpty { addInfo(state.versionLine) }
         addAction("Quit the Menu Bar Icon", #selector(quit))
@@ -675,6 +676,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openOrchestrator() {
         if let link = state.orchestratorLink, let url = URL(string: link) { NSWorkspace.shared.open(url) }
+    }
+
+    /// macOS asks before a program may read Documents, Desktop or Downloads, and on a Mac with
+    /// nobody watching that question is never answered. Full Disk Access for the program that
+    /// runs the agent ends those questions. Only a person can grant it, in System Settings; this
+    /// opens the right page and puts the program's path on the clipboard.
+    @objc func fullDiskAccess() {
+        let plist = NSDictionary(contentsOf: agentPlist)
+        let program = (plist?["ProgramArguments"] as? [String])?.first ?? "/opt/homebrew/bin/node"
+        let real = URL(fileURLWithPath: program).resolvingSymlinksInPath().path
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(real, forType: .string)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") { NSWorkspace.shared.open(url) }
+
+        let alert = NSAlert()
+        alert.messageText = "Give CCA Full Disk Access"
+        alert.informativeText = """
+        System Settings has opened at Privacy & Security → Full Disk Access.
+
+        1. If "node" is in the list, switch it on.
+        2. If it is not: click +, press ⌘⇧G, paste (the path is on the clipboard) and press Return, then switch it on.
+
+        \(real)
+
+        3. Come back here and choose Restart the Agent.
+
+        After Homebrew updates node, the path changes and this has to be done again.
+        """
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc func openLogs() { NSWorkspace.shared.open(logDir) }
